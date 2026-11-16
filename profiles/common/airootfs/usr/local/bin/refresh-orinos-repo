@@ -9,6 +9,7 @@ set -euo pipefail
 mkdir -p /orinos-repo/x86_64
 if [ -d /opt/orinos-repo/x86_64 ] && [ -f /opt/orinos-repo/x86_64/orinos.db.tar.gz ]; then
     cp -a /opt/orinos-repo/x86_64/. /orinos-repo/x86_64/
+    ln -sfn orinos.db.tar.gz /orinos-repo/x86_64/orinos.db
 else
     echo "refresh-orinos-repo: no embedded repo found, skipping" >&2
     exit 0

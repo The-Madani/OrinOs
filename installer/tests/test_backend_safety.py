@@ -11,6 +11,7 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from unittest.mock import patch, MagicMock
 
 BACKEND = Path(__file__).resolve().parent.parent / 'install.py'
 failures = []
@@ -85,7 +86,12 @@ with tempfile.TemporaryDirectory() as tmp:
         check('load_plan rejects a plan without repo_url',
               'repo_url' in str(exc), str(exc))
 
-    good = dict(missing, repo_url='file:///orinos-repo/x86_64')
+    good = dict(missing, repo_url='file:///orinos-repo/x86_64',
+                partitions=[
+                    {'kind': 'create', 'start_mib': 1, 'size_mib': 512,
+                     'fs': 'fat32', 'mountpoint': '/boot'},
+                    {'kind': 'create', 'start_mib': 513, 'size_mib': 0,
+                     'fs': 'ext4', 'mountpoint': '/'}])
     path.write_text(json.dumps(good))
     plan = backend.load_plan(path)
     check('load_plan fills in defaults', plan['desktop'] == 'full'
@@ -98,7 +104,177 @@ with tempfile.TemporaryDirectory() as tmp:
     except ValueError:
         check('load_plan rejects an unknown desktop variant', True)
 
+    for label, change in (
+            ('string wipe', {'wipe': 'false'}),
+            ('empty partitions', {'partitions': []}),
+            ('unknown bootloader', {'bootloader': 'invalid'}),
+            ('missing root', {'partitions': good['partitions'][:1]}),
+            ('duplicate root', {'partitions': good['partitions'] +
+                               [good['partitions'][1]]}),
+            ('non-object encryption', {'encryption': 'yes'}),
+            ('encrypted swap partition', {
+                'encryption': {'password': 'test-only'}, 'swap': 'partition'}),
+            ('encrypted swap hidden in partition list', {
+                'encryption': {'password': 'test-only'}, 'swap': 'none',
+                'partitions': good['partitions'] + [{
+                    'kind': 'create', 'start_mib': 20000, 'size_mib': 1024,
+                    'fs': 'linux-swap', 'mountpoint': None}]}),
+            ('invalid keyboard', {'keyboard': 'canda'}),
+            ('hostname with newline', {'hostname': 'test\n'}),
+            ('locale with newline', {'locale': 'en_US.UTF-8\n'}),
+            ('timezone with newline', {'timezone': 'UTC\n'})):
+        path.write_text(json.dumps(dict(good, **change)))
+        try:
+            backend.load_plan(path)
+            check(f'rejects {label}', False)
+        except ValueError:
+            check(f'rejects {label}', True)
+
+    for swap in ('swapfile', 'none'):
+        path.write_text(json.dumps(dict(
+            good, encryption={'password': 'test-only'}, swap=swap)))
+        check(f'encryption supports {swap}',
+              backend.load_plan(path)['swap'] == swap)
+    for user in ('root', 'nobody', 'sddm', 'polkitd', 'systemd-network'):
+        path.write_text(json.dumps(dict(good, user=user)))
+        try:
+            backend.load_plan(path)
+            check(f'rejects reserved username {user}', False)
+        except ValueError as exc:
+            check(f'rejects reserved username {user}', 'reserved' in str(exc))
+    path.write_text(json.dumps(dict(good, user='synthetic-service')))
+    with patch.object(backend.pwd, 'getpwnam',
+                      return_value=types.SimpleNamespace(pw_uid=42)):
+        try:
+            backend.load_plan(path)
+            check('rejects other live-system service accounts', False)
+        except ValueError as exc:
+            check('rejects other live-system service accounts',
+                  'reserved' in str(exc))
+    path.write_text(json.dumps(dict(good, user='ordinary-user')))
+    with patch.object(backend.pwd, 'getpwnam', side_effect=KeyError):
+        check('accepts a new regular username',
+              backend.load_plan(path)['user'] == 'ordinary-user')
+    for name in ('Name, Surname', 'Name:Surname', 'Name=Surname', 'Name\nSurname'):
+        path.write_text(json.dumps(dict(good, full_name=name)))
+        try:
+            backend.load_plan(path)
+            check(f'rejects invalid full name {name!r}', False)
+        except ValueError:
+            check(f'rejects invalid full name {name!r}', True)
+    path.write_text(json.dumps(dict(good, full_name='علی رضایی')))
+    check('accepts Persian full name',
+          backend.load_plan(path)['full_name'] == 'علی رضایی')
+
+    for url in ('http://example.test/repo', 'https://', 'https:///repo',
+                'https://example.test/\n[core]', 'https://user:secret@example.test',
+                'https://example.test/#fragment', 'https://example.test:bad/repo',
+                'https://example.test/\x00'):
+        path.write_text(json.dumps(dict(good, target_repo_url=url)))
+        try:
+            backend.load_plan(path)
+            check(f'rejects invalid update URL {url!r}', False)
+        except ValueError:
+            check(f'rejects invalid update URL {url!r}', True)
+
+    target = Path(tmp) / 'target'
+    (target / 'etc').mkdir(parents=True)
+    config = target / 'etc/pacman.conf'
+    config.write_text(
+        '[options]\nArchitecture = auto\n\n'
+        ' [orinos] # ISO snapshot\nServer = file:///orinos-repo/x86_64\n'
+        '[core]\nInclude = /etc/pacman.d/mirrorlist\n'
+        '[orinos]\nServer = file:///old-copy\n'
+        '[extra]\nInclude = /etc/pacman.d/mirrorlist\n')
+    url = 'https://example.test/orinos/$arch/'
+    backend.configure_update_repo(target, url)
+    configured = config.read_text()
+    backend.configure_update_repo(target, url)
+    check('update repository replacement is idempotent',
+          config.read_text() == configured)
+    check('update repository replaces every old snapshot block',
+          configured.count('[orinos]') == 1 and 'file:///' not in configured
+          and 'Server = https://example.test/orinos/$arch\n' in configured)
+    check('update repository preserves Arch configuration',
+          all(s in configured for s in (
+              '[options]\nArchitecture = auto', '[core]\nInclude =',
+              '[extra]\nInclude =')))
+    with patch.object(backend, 'check_not_busy'), \
+            patch.object(backend, 'check_target_empty'), \
+            patch.object(backend, 'check_boot_mode', return_value='uefi'), \
+            patch.object(backend.urllib.request, 'urlopen',
+                         return_value=MagicMock()) as open_url:
+        backend.preflight(dict(
+            good, disk=str(path), target_repo_url=url), target)
+        check('preflight expands pacman repository URL variables',
+              open_url.call_args_list[-1].args[0].full_url ==
+              'https://example.test/orinos/x86_64/orinos.db')
+        open_url.side_effect = OSError('repository unavailable')
+        try:
+            backend.preflight(dict(good, disk=str(path)), target)
+            check('preflight rejects unavailable repositories', False)
+        except backend.PreflightError:
+            check('preflight rejects unavailable repositories', True)
+
+# Use the actual kbd parser without accessing/changing the running console.
+for desktop, console in backend.CONSOLE_KEYMAPS.items():
+    parsed = subprocess.run(['loadkeys', '--unicode', '--bkeymap', console],
+                            capture_output=True)
+    check(f'{desktop} maps to a valid console keymap ({console})',
+          parsed.returncode == 0, parsed.stderr.decode(errors='replace'))
+
 # --- encrypted-root ordering ------------------------------------------------
+backend.validate_partition_ranges([(1, 512), (513, 1000)], 0, 1513)
+check('adjacent partitions are valid', True)
+for label, ranges in (
+        ('overlapping partitions', [(1, 512), (500, 1000)]),
+        ('out-of-bounds partition', [(1, 2000)]),
+        ('zero-sized partition', [(513, 0)])):
+    try:
+        backend.validate_partition_ranges(ranges, 0, 1513)
+        check(f'rejects {label}', False)
+    except ValueError:
+        check(f'rejects {label}', True)
+
+with tempfile.TemporaryDirectory() as tmp:
+    target = Path(tmp)
+    for directory in ('etc', 'boot', 'home/test', 'boot/EFI/refind'):
+        (target / directory).mkdir(parents=True, exist_ok=True)
+    for filename in ('boot/vmlinuz-linux', 'boot/initramfs-linux.img'):
+        (target / filename).write_text('test')
+    verify_plan = {'user': 'test', 'bootloader': 'refind'}
+    try:
+        backend.verify_install(verify_plan, target, 'uefi')
+        check('verification rejects missing fstab and rEFInd', False)
+    except RuntimeError as exc:
+        check('verification rejects missing fstab and rEFInd',
+              'fstab' in str(exc) and 'rEFInd' in str(exc))
+    (target / 'etc/fstab').write_text(
+        'UUID=root / ext4 defaults 0 1\nUUID=boot /boot vfat defaults 0 2\n')
+    (target / 'boot/EFI/refind/refind_x64.efi').write_text('test')
+    backend.verify_install(verify_plan, target, 'uefi')
+    check('verification accepts required rEFInd artifacts', True)
+    (target / 'boot/grub/x86_64-efi').mkdir(parents=True)
+    (target / 'boot/grub/grub.cfg').write_text('fixture')
+    verify_plan['bootloader'] = 'grub'
+    loader = target / 'boot/EFI/GRUB/grubx64.efi'
+    loader.parent.mkdir()
+    for label in ('missing', 'directory', 'empty'):
+        if label == 'directory':
+            loader.mkdir()
+        elif label == 'empty':
+            loader.rmdir()
+            loader.touch()
+        try:
+            backend.verify_install(verify_plan, target, 'uefi')
+            check(f'GRUB verification rejects {label} EFI executable', False)
+        except RuntimeError as exc:
+            check(f'GRUB verification rejects {label} EFI executable',
+                  'GRUB EFI executable' in str(exc))
+    loader.write_bytes(b'nonempty EFI fixture')
+    backend.verify_install(verify_plan, target, 'uefi')
+    check('GRUB verification accepts its nonempty EFI file', True)
+
 check('cryptsetup is a pre-initramfs package',
       'cryptsetup' in backend.PRE_INITRAMFS_PACKAGES,
       str(backend.PRE_INITRAMFS_PACKAGES))

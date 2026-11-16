@@ -4,6 +4,8 @@
 // 'orinos-live' group (secondary path, for custom live builds).
 polkit.addRule(function (action, subject) {
     if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/bin/orinos-installer-root" &&
+        subject.local && subject.active &&
         (subject.user == "liveuser" || subject.isInGroup("orinos-live"))) {
         return polkit.Result.YES;
     }

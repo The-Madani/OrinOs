@@ -2,21 +2,24 @@
 
 pkgname=orinos-installer
 pkgver=0.1.0
-pkgrel=19
+pkgrel=24
 pkgdesc="OrinOs graphical installer (PySide6 frontend over archinstall)"
 arch=('any')
 license=('GPL-3.0-only')
 depends=('python' 'pyside6' 'archinstall' 'polkit')
 source=("orinos-installer"
-        "orinos-installer.desktop"
-        "orinos-installer-admin.rules"
+        "orinos-installer-root"
         "orinos_installer.py"
-        "install.py")
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+        "install.py"
+        "orinos-installer.desktop"
+        "orinos-installer-admin.rules")
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 package() {
     install -Dm755 "${srcdir}/orinos-installer" \
         "${pkgdir}/usr/bin/orinos-installer"
+    install -Dm755 "${srcdir}/orinos-installer-root" \
+        "${pkgdir}/usr/bin/orinos-installer-root"
     install -Dm644 "${srcdir}/orinos_installer.py" \
         "${pkgdir}/usr/lib/orinos-installer/orinos_installer.py"
     install -Dm644 "${srcdir}/install.py" \

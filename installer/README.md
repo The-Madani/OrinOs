@@ -34,6 +34,45 @@ gui/orinos_installer.py        graphical installer frontend (PySide6)
 ../packages/build-repo.sh      builds the [orinos] repo from ../packages/
 ```
 
+`packages/build-repo.sh` stages the canonical Python sources from
+`installer/` alongside the installer PKGBUILD. They are declared in `source`,
+so a source archive made from that staging directory is self-contained.
+Build through `packages/build-repo.sh`, not directly in the package directory.
+
+Installation currently requires UEFI firmware. The live ISO can still boot
+in BIOS mode, but the installer rejects that mode before changing the disk.
+The final page offers explicit reboot; unimplemented automatic reboot and
+release-note checkboxes are no longer shown.
+
+Manual partitioning supports existing partitions and multiple new partitions
+inside each free-space gap. Use a swapfile or no swap in manual mode; automatic
+erase mode additionally supports a dedicated swap partition.
+
+Encrypted installs support a swapfile on the encrypted root or no swap.
+A dedicated unencrypted swap partition is rejected in both the GUI and
+backend. Desktop keyboard layouts (XKB) are mapped separately to Linux
+console keymaps; layouts with no console equivalent use US on the console.
+
+### Optional future OrinOs updates
+
+No hosted service is required or enabled by default. The installed system
+keeps the embedded ISO repository snapshot; Arch's repositories still receive
+their normal online updates, but the snapshot cannot supply newer OrinOs
+packages.
+
+If a real HTTPS pacman repository is published later, place its **directory**
+URL in `/etc/orinos/update-repo-url` in the live image before installation.
+The installer checks availability before disk operations and replaces only
+the target's `[orinos]` block. `ORINOS_UPDATE_REPO_URL` can override this for
+direct launches, but is intentionally not forwarded by the privileged
+launcher. No URL or hosting account is created automatically. Public free
+hosting can be used; a paid server is not necessary.
+
+The current repository uses `SigLevel = Optional TrustedOnly`: signatures,
+when present, must be trusted, but unsigned packages are still accepted.
+Required signing and key distribution are not yet implemented; do not treat
+this as a fully signed update infrastructure.
+
 ## Graphical frontend
 
 `gui/orinos_installer.py` wraps the same backend:

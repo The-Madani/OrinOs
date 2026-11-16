@@ -9,6 +9,7 @@ import importlib.util
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -174,6 +175,283 @@ check('plan root_fs is a bare filesystem name',
 check('plan bootloader is a bare id',
       plan['bootloader'] in ('grub', 'systemd-boot', 'refind', 'none'),
       repr(plan['bootloader']))
+
+from unittest.mock import patch
+
+# Synthetic disks only: exercise the plans without launching the backend.
+oi.read_disks = lambda: [('/dev/test-a', 'Test A', 32768),
+                        ('/dev/test-b', 'Test B', 32768)]
+def fake_partitions(device):
+    slot = f'{device} free [0]'
+    oi.free_starts.clear()
+    oi.free_starts[slot] = 1
+    return [oi.PartitionRow(slot, 32766, 'freespace', '', '', 1)]
+oi.read_partitions = fake_partitions
+w = oi.Wizard()
+w.rb_enc_luks.setChecked(True)
+w.enc_pass.setText('secret123')
+w.enc_pass2.setText('different')
+w.swap_spin.setValue(4096)
+w.kb_combo.setCurrentIndex(w.kb_combo.findData('ir'))
+w.rb_clock_12.setChecked(True)
+w.pick_language('fa')
+check('language switch preserves uncommitted encryption and confirmation',
+      w.rb_enc_luks.isChecked() and w.enc_pass.text() == 'secret123'
+      and w.enc_pass2.text() == 'different')
+check('language switch preserves swap, keyboard and clock choices',
+      w.swap_spin.value() == 4096 and w.kb_combo.currentData() == 'ir'
+      and w.rb_clock_12.isChecked())
+w.rb_enc_none.setChecked(True)
+w.fs_combo.setCurrentIndex(w.fs_combo.findData('btrfs'))
+w.bootloader_combo.setCurrentIndex(w.bootloader_combo.findData('systemd-boot'))
+w.pick_language('fa')
+check('language switch preserves chosen filesystem and bootloader',
+      w.fs_combo.currentData() == 'btrfs' and
+      w.bootloader_combo.currentData() == 'systemd-boot')
+w.selected_device = None
+check('verify without a disk returns false', not w.verify_layout())
+w.refresh_disk_page()
+w.rb_manual.setChecked(True)
+w.partition_table.setCurrentCell(0, 0)
+
+class PartitionDialog:
+    result = (512, 'fat32', '/boot')
+    def __init__(self, *args):
+        pass
+    def exec(self):
+        return oi.QDialog.Accepted
+
+with patch.object(oi, 'NewPartitionDialog', PartitionDialog):
+    w.create_partition()
+check('create button accepts an actual free-space row',
+      len(w.created_partitions) == 1)
+w.created_partitions.append({
+    'free_slot': '/dev/test-a free [0]', 'size_mib': 10000,
+    'fstype': 'ext4', 'mountpoint': '/'})
+check('new boot and root partitions satisfy manual validation',
+      w.verify_layout())
+plan = w.build_plan()
+check('partitions in one gap get successive offsets',
+      [p['start_mib'] for p in plan['partitions']] == [1, 513])
+w.created_partitions[1]['size_mib'] = 32766
+check('overfull gap is rejected', not w.verify_layout())
+w.undo_partition()
+check('last new partition can be removed', len(w.created_partitions) == 1)
+w.device_combo.setCurrentIndex(1)
+check('changing disk clears pending partitions',
+      not w.created_partitions and not w.manual_assignments)
+w.manual_assignments = {'/dev/test-b1': '/'}
+w.manual_assignments.clear()
+w._sync_assignment_column(clear=True)
+check('clearing final assignment does not crash', True)
+w.rb_auto.setChecked(True)
+w.swap_mode = 'partition'
+w.swap_size_mib = 8192
+parts = w.build_plan()['partitions']
+check('swap follows root without overlapping',
+      parts[2]['start_mib'] == parts[1]['start_mib'] + parts[1]['size_mib']
+      and parts[2]['start_mib'] + parts[2]['size_mib'] == 32767)
+check('swap uses the archinstall filesystem identifier',
+      parts[2]['fs'] == 'linux-swap')
+w._confirm = lambda *args: True
+w.rb_enc_luks.setChecked(True)
+w.rb_swap_part.setChecked(True)
+w.validate_disk()
+check('GUI rejects encryption with a swap partition',
+      w.disk_status.text() == w.t['encrypt_swap'])
+w.encrypt = True
+try:
+    w.build_plan()
+    check('plan builder rejects encrypted swap partitions', False)
+except ValueError:
+    check('plan builder rejects encrypted swap partitions', True)
+w.encrypt = False
+w.rb_enc_none.setChecked(True)
+w.rb_swap_file.setChecked(True)
+w.username_edit.setText('testuser')
+w.password_edit.setText('abcdef')
+w.password2_edit.setText('abcdef')
+w.hostname_edit.setText('bad hostname')
+w.validate_user()
+check('invalid hostname is rejected before review',
+      w.user_status.text() == w.t['hostname_invalid'])
+w.hostname_edit.setText('orinos-test')
+for name in ('Name, Surname', 'Name:Surname', 'Name=Surname'):
+    w.fullname_edit.setText(name)
+    w.validate_user()
+    check(f'GUI rejects invalid full name {name!r}',
+          w.user_status.text() == w.t['fullname_invalid'])
+w.fullname_edit.setText('علی رضایی')
+w.validate_user()
+check('GUI accepts Persian full name', w.stack.currentIndex() == 6)
+w.fullname_edit.clear()
+with patch.object(oi, 'read_partitions', return_value=[
+        oi.PartitionRow('/dev/test-b1', 512, 'vfat', '', '', 1),
+        oi.PartitionRow('/dev/test-b2', 10000, 'ext4', '', '', 513)]):
+    w.rb_manual.setChecked(True)
+    w.manual_assignments = {'/dev/test-b1': '/boot', '/dev/test-b2': '/'}
+    w.rb_enc_luks.setChecked(True)
+    w.enc_pass.setText('secret123')
+    w.enc_pass2.setText('secret123')
+    w.validate_disk()
+    check('existing root encryption is rejected in the disk page',
+          w.disk_status.text() == w.t['encrypt_existing'])
+w.rb_auto.setChecked(True)
+w.rb_enc_none.setChecked(True)
+
+check('Brazilian and Canadian layouts use XKB identifiers',
+      ('br', 'Brazilian Portuguese') in oi.KEYBOARD_LAYOUTS and
+      ('ca', 'Canadian French') in oi.KEYBOARD_LAYOUTS and
+      not {'brai', 'canda'} & {code for code, _ in oi.KEYBOARD_LAYOUTS})
+with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+    os.environ.pop('ORINOS_UPDATE_REPO_URL', None)
+    setting = Path(tmp) / 'update-repo-url'
+    with patch.object(oi, 'UPDATE_REPO_CONFIG', setting):
+        check('no hosted repository is enabled by default',
+              'target_repo_url' not in w.build_plan())
+        w.build_summary()
+        check('summary explains snapshot when no repository is configured',
+              w.t['repo_snapshot'] in w.summary_label.text())
+        setting.write_text('https://example.test/orinos/$arch\n')
+        check('baked repository setting survives a cleared environment',
+              w.build_plan()['target_repo_url'] ==
+              'https://example.test/orinos/$arch')
+        w.build_summary()
+        check('summary uses the same baked setting as the plan',
+              w.t['repo_snapshot'] not in w.summary_label.text())
+        os.environ['ORINOS_UPDATE_REPO_URL'] = 'https://override.test/repo'
+        check('explicit direct-launch override takes precedence',
+              w.build_plan()['target_repo_url'] == 'https://override.test/repo')
+with patch.object(w, '_save_log'):
+    w._on_finished(1)
+    check('failed install displays failure on final page',
+          w.done_text.text() == w.t['install_failed'])
+    w._on_finished(-15)
+    check('cancelled install displays cancellation',
+          w.done_text.text() == w.t['cancelled'])
+    w._on_finished(0)
+    check('successful install displays success',
+          w.done_text.text() == w.t['done_text'])
+
+import tempfile
+import json
+with tempfile.TemporaryDirectory() as tmp:
+    class WorkerStub:
+        def __init__(self, *args):
+            from unittest.mock import Mock
+            self.log = Mock()
+            self.stage = Mock()
+            self.finished = Mock()
+        def start(self):
+            pass
+    original_dump = json.dump
+    modes = []
+    def observe_dump(plan, fh):
+        modes.append(os.fstat(fh.fileno()).st_mode & 0o777)
+        original_dump(plan, fh)
+    with patch.object(oi, 'InstallWorker', WorkerStub), \
+            patch.object(oi.tempfile, 'tempdir', tmp), \
+            patch.object(oi.json, 'dump', observe_dump):
+        w.start_install()
+        path = w._plan_file
+        check('plan is private before writing secrets', modes == [0o600])
+        with patch.object(w, '_save_log'):
+            w._on_finished(1)
+        check('plan removed after failure', not os.path.exists(path))
+
+# Plan creation must be transactional: no partial secret files, backend or
+# progress page if creation, wrapping, writing or buffered close fails.
+from contextlib import ExitStack
+with tempfile.TemporaryDirectory() as tmp:
+    original_fdopen = os.fdopen
+    raw_fds = []
+
+    def fail_fdopen(fd, *args, **kwargs):
+        raw_fds.append(fd)
+        raise OSError('simulated fdopen failure')
+
+    def partial_dump(plan, fh):
+        fh.write('{"password":"fixture-secret"')
+        fh.flush()
+        raise OSError('simulated disk full')
+
+    class CloseFailure:
+        def __init__(self, fd, *args, **kwargs):
+            self.file = original_fdopen(fd, *args, **kwargs)
+        def __enter__(self):
+            return self.file
+        def __exit__(self, *args):
+            self.file.close()
+            raise OSError('simulated buffered close failure')
+
+    for failure in ('create', 'fdopen', 'write', 'close'):
+        w.stack.setCurrentIndex(6)
+        with ExitStack() as patches:
+            patches.enter_context(patch.object(oi.tempfile, 'tempdir', tmp))
+            worker = patches.enter_context(patch.object(oi, 'InstallWorker'))
+            warning = patches.enter_context(
+                patch.object(oi.QMessageBox, 'warning'))
+            if failure == 'create':
+                patches.enter_context(patch.object(
+                    oi.tempfile, 'mkstemp', side_effect=OSError('no space')))
+            elif failure == 'fdopen':
+                patches.enter_context(patch.object(
+                    oi.os, 'fdopen', side_effect=fail_fdopen))
+            elif failure == 'write':
+                patches.enter_context(patch.object(
+                    oi.json, 'dump', side_effect=partial_dump))
+            else:
+                patches.enter_context(patch.object(
+                    oi.os, 'fdopen', side_effect=CloseFailure))
+            w.start_install()
+            check(f'{failure} failure removes all partial plan files',
+                  not list(Path(tmp).glob('orinos-plan-*'))
+                  and w._plan_file is None)
+            check(f'{failure} failure stays on review without a backend',
+                  w.stack.currentIndex() == 6 and not w.install_running
+                  and not worker.called)
+            check(f'{failure} failure explains that installation has not started',
+                  warning.call_args.args[2] == w.t['plan_write_failed'])
+    for fd in raw_fds:
+        try:
+            os.fstat(fd)
+            check('fdopen failure closes its raw descriptor', False)
+        except OSError:
+            check('fdopen failure closes its raw descriptor', True)
+    with patch.object(oi.tempfile, 'tempdir', tmp), \
+            patch.object(oi, 'InstallWorker', WorkerStub):
+        w.start_install()
+        check('installation can be retried after a plan write failure',
+              w.install_running and w.stack.currentIndex() == 7)
+        with patch.object(w, '_save_log'):
+            w._on_finished(1)
+
+# Cancellation must reach children as well as the backend.
+import subprocess
+import signal
+child = (
+    'import signal,sys; '
+    'signal.signal(signal.SIGTERM, lambda *a: '
+    '(print("child stopped", flush=True), sys.exit(0))); '
+    'print("child ready", flush=True); signal.pause()')
+parent = (
+    'import subprocess,sys,signal; '
+    f'subprocess.Popen([sys.executable, "-c", {child!r}]); signal.pause()')
+worker = oi.InstallWorker([])
+worker.proc = subprocess.Popen(
+    [sys.executable, '-c', parent], stdout=subprocess.PIPE,
+    text=True, start_new_session=True)
+try:
+    check('cancellation fixture ready',
+          worker.proc.stdout.readline().strip() == 'child ready')
+    worker.cancel()
+    output, _ = worker.proc.communicate(timeout=5)
+    check('cancel terminates the subprocess group', 'child stopped' in output)
+finally:
+    try:
+        os.killpg(worker.proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 print()
 if failures:

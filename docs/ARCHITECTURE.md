@@ -1,5 +1,19 @@
 # OrinOs Architecture
 
+## Current implementation
+
+The live profiles are now `profiles/common/` layered with `profiles/desktop/`
+or `profiles/terminal/`. Build with `./build-iso.sh desktop` or
+`./build-iso.sh terminal`. References to `profiles/orinos-live/` below
+describe the original profile, not the current checkout.
+
+The PySide6 frontend is implemented in `installer/gui/orinos_installer.py`.
+Its PKGBUILD packages that source and `installer/install.py` directly.
+Regression checks live in `installer/tests/`; complete GUI-driven VM
+installation and boot verification remain separate integration work.
+
+The architectural decisions and historical phase notes follow.
+
 Status: Phase 6 PoC passed (installer backend verified end-to-end in a VM).
 Phase 7 (automated testing) is next; the graphical installer frontend is
 built on the verified archinstall library path.

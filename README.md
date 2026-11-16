@@ -12,10 +12,12 @@ repository and branding — while installed systems keep updating with
 `pacman -Syu` from the Arch repositories plus the OrinOs repository.
 
 **Status:** Phases 1–6 complete. A bootable live ISO exists
-(`profiles/orinos-live/`, built with `archiso`), and the installer backend
+(`profiles/common/` plus `profiles/desktop/` or `profiles/terminal/`,
+built with `archiso`), and the installer backend
 was verified end-to-end in a VM: an online install of a full Plasma desktop
 with the first OrinOs package from the `[orinos]` repository. The graphical
-installer frontend (Phase 6 follow-up) is the next deliverable. See
+installer frontend is implemented in PySide6 with English and Persian support;
+full GUI installation verification in a VM remains a test target. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture, decision
 statuses (DECIDED / PROVISIONAL / TO BE EVALUATED) and the phase roadmap,
 and [installer/README.md](installer/README.md) to reproduce the
@@ -25,7 +27,7 @@ installer verification.
 
 ```
 docs/                 Architecture and project documentation
-profiles/orinos-live/ archiso live ISO profile (Phase 2)
+profiles/             Shared, desktop and terminal archiso profiles
 branding/             Brand assets (Phase 5)
 installer/            Installer: archinstall-as-library + [orinos] repo (Phase 6)
 packages/             OrinOs package sources (PKGBUILDs)
@@ -38,7 +40,7 @@ packages/             OrinOs package sources (PKGBUILDs)
 3. ~~Boot testing~~
 4. ~~Distribution configuration~~
 5. ~~Branding~~
-6. ~~Installer evaluation + PoC (archinstall library — PASSED)~~ ← graphical installer frontend next
+6. ~~Installer evaluation + PoC (archinstall library — PASSED)~~; graphical frontend implemented
 7. Automated testing
 8. CI/CD
 9. First public release

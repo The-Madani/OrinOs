@@ -40,6 +40,10 @@ import shlex
 import shutil
 import subprocess
 import sys
+import signal
+import urllib.request
+import pwd
+from urllib.parse import urlsplit
 from pathlib import Path
 
 from archinstall.lib.disk.device_handler import device_handler
@@ -123,6 +127,8 @@ def desktop_packages(variant: str) -> list:
 def load_plan(path: Path) -> dict:
     with open(path) as fh:
         plan = json.load(fh)
+    if not isinstance(plan, dict):
+        raise ValueError('plan must be an object')
     for key in ('disk', 'wipe', 'partitions', 'user', 'password',
                 'hostname', 'repo_url'):
         if key not in plan:
@@ -143,15 +149,31 @@ def load_plan(path: Path) -> dict:
     plan.setdefault('disk_label', 'orinos')
     plan.setdefault('full_name', '')
     plan.setdefault('root_password', '')
+    plan.setdefault('clock_24h', True)
     _validate_plan(plan)
     return plan
 
 
 USERNAME_RE = re.compile(r'^[a-z_][a-z0-9_-]{0,31}$')
+# Accounts created by the base system and the services we install, even if
+# the build/live host does not have those packages installed yet.
+RESERVED_USERNAMES = frozenset({
+    'root', 'bin', 'daemon', 'mail', 'ftp', 'http', 'nobody', 'dbus',
+    'sddm', 'polkitd', 'avahi', 'uuidd', 'tss',
+})
 HOSTNAME_RE = re.compile(r'^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$')
 LOCALE_RE = re.compile(r'^[A-Za-z]{2,3}_[A-Za-z]{2}(\.[A-Za-z0-9-]+)?(@\w+)?$')
 TZ_RE = re.compile(r'^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$')
 KEYMAP_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
+# XKB identifiers are not Linux console keymap names. Where kbd has no
+# equivalent, use US on the console and retain the selected desktop layout.
+CONSOLE_KEYMAPS = {
+    'us': 'us', 'gb': 'uk', 'de': 'de', 'fr': 'fr', 'es': 'es',
+    'it': 'it', 'ru': 'ru', 'ir': 'fa', 'tr': 'trq', 'ara': 'us',
+    'br': 'br-abnt2', 'ca': 'cf', 'jp': 'jp106', 'kr': 'us',
+    'cn': 'us', 'in': 'us', 'nl': 'nl', 'se': 'sv-latin1',
+    'ch': 'sg', 'pl': 'pl',
+}
 
 
 def _validate_plan(plan: dict) -> None:
@@ -160,13 +182,78 @@ def _validate_plan(plan: dict) -> None:
     The plan comes from a GUI or is hand-written; none of these fields may
     carry whitespace, quotes or shell metacharacters.
     """
-    if not USERNAME_RE.match(plan['user']):
+    for key in ('user', 'hostname', 'locale', 'timezone', 'keyboard',
+                'disk', 'password', 'repo_url', 'full_name', 'root_password'):
+        if not isinstance(plan.get(key), str):
+            raise ValueError(f'{key} must be a string')
+    for key in ('wipe', 'autologin', 'clock_24h'):
+        if type(plan.get(key)) is not bool:
+            raise ValueError(f'{key} must be a boolean')
+    for key, choices in {
+        'bootloader': ('grub', 'systemd-boot', 'refind', 'none'),
+        'swap': ('none', 'swapfile', 'partition'),
+        'root_fs': ('ext4', 'btrfs', 'xfs', 'f2fs'),
+        'install_mode': ('online',),
+    }.items():
+        if plan.get(key) not in choices:
+            raise ValueError(f'unsupported {key}')
+    if not plan['password']:
+        raise ValueError('password must not be empty')
+    if not plan['repo_url'].startswith(('file:///', 'https://', 'http://')):
+        raise ValueError('unsupported repository URL')
+    partitions = plan.get('partitions')
+    if not isinstance(partitions, list) or not partitions:
+        raise ValueError('partitions must be a non-empty list')
+    mounts, devices = set(), set()
+    for entry in partitions:
+        if not isinstance(entry, dict):
+            raise ValueError('partition must be an object')
+        mp = entry.get('mountpoint')
+        if mp is not None:
+            if mp not in ('/', '/boot', '/home') or mp in mounts:
+                raise ValueError('invalid or duplicate mountpoint')
+            mounts.add(mp)
+        if entry.get('kind') == 'create':
+            for key in ('start_mib', 'size_mib'):
+                if type(entry.get(key)) is not int or entry[key] < 0:
+                    raise ValueError(f'{key} must be a non-negative integer')
+            if entry['start_mib'] < 1:
+                raise ValueError('partition must start after the disk header')
+            fs = entry.get('fs')
+            if fs not in ('ext4', 'btrfs', 'xfs', 'f2fs', 'fat32', 'linux-swap'):
+                raise ValueError('unsupported filesystem')
+            if mp == '/boot' and (fs != 'fat32' or entry['size_mib'] < 512):
+                raise ValueError('/boot requires at least 512 MiB FAT32')
+            if mp in ('/', '/home') and fs not in ('ext4', 'btrfs', 'xfs', 'f2fs'):
+                raise ValueError('root and home require a Linux filesystem')
+            if fs == 'linux-swap' and mp is not None:
+                raise ValueError('swap cannot have a mountpoint')
+        elif entry.get('kind') == 'existing' and not plan['wipe']:
+            dev = entry.get('dev')
+            if not isinstance(dev, str) or not dev.startswith('/dev/') or dev in devices:
+                raise ValueError('invalid or duplicate existing device')
+            devices.add(dev)
+            if mp == '/' and plan.get('encryption'):
+                raise ValueError('encryption requires a newly created root partition')
+        else:
+            raise ValueError('invalid partition kind')
+    if not {'/', '/boot'} <= mounts:
+        raise ValueError('root and boot partitions are required')
+    if not USERNAME_RE.fullmatch(plan['user']):
         raise ValueError(f'invalid user name: {plan["user"]!r}')
-    if not HOSTNAME_RE.match(plan['hostname']):
+    if plan['user'] in RESERVED_USERNAMES or plan['user'].startswith('systemd-'):
+        raise ValueError('user name is reserved for a system account')
+    try:
+        account = pwd.getpwnam(plan['user'])
+    except KeyError:
+        account = None
+    if account is not None and (account.pw_uid < 1000 or account.pw_uid == 65534):
+        raise ValueError('user name is reserved for a system account')
+    if not HOSTNAME_RE.fullmatch(plan['hostname']):
         raise ValueError(f'invalid hostname: {plan["hostname"]!r}')
-    if not LOCALE_RE.match(plan['locale']):
+    if not LOCALE_RE.fullmatch(plan['locale']):
         raise ValueError(f'invalid locale: {plan["locale"]!r}')
-    if not TZ_RE.match(plan['timezone']):
+    if not TZ_RE.fullmatch(plan['timezone']):
         raise ValueError(f'invalid timezone: {plan["timezone"]!r}')
     if not KEYMAP_RE.match(plan['keyboard']):
         raise ValueError(f'invalid keyboard layout: {plan["keyboard"]!r}')
@@ -180,11 +267,55 @@ def _validate_plan(plan: dict) -> None:
         if '\n' in value or '\r' in value:
             raise ValueError(f'{key} must not contain newlines')
     swap_mib = plan.get('swap_size_mib', 0)
-    if not isinstance(swap_mib, int) or swap_mib < 0:
+    if type(swap_mib) is not int or swap_mib < 0:
         raise ValueError('swap_size_mib must be a non-negative integer')
     enc = plan.get('encryption')
-    if enc and not enc.get('password'):
+    if enc is not None and (not isinstance(enc, dict) or
+                           not isinstance(enc.get('password'), str) or
+                           not enc['password']):
         raise ValueError('encryption requires a non-empty password')
+    if enc and (plan['swap'] == 'partition' or any(
+            p.get('fs') == 'linux-swap' for p in partitions)):
+        raise ValueError('Encrypted installations require a swapfile or no swap')
+    if plan['keyboard'] not in CONSOLE_KEYMAPS:
+        raise ValueError('unsupported desktop keyboard layout')
+    update_url = plan.get('target_repo_url')
+    if update_url is not None:
+        validate_update_repo_url(update_url)
+
+
+def validate_update_repo_url(url: str) -> None:
+    """Do not allow configuration lines or credentials in a repository URL."""
+    if (not isinstance(url, str) or
+            any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)):
+        raise ValueError('target_repo_url must be an HTTPS repository URL')
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port  # Accessing this property validates the port.
+        valid = (parsed.scheme == 'https' and parsed.hostname and
+                 parsed.username is None and parsed.password is None and
+                 not parsed.fragment and not parsed.query)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError('target_repo_url must be an HTTPS repository URL')
+
+
+def configure_update_repo(target: Path, url: str) -> None:
+    """Replace, rather than append, the target's snapshot repository."""
+    validate_update_repo_url(url)
+    config = target / 'etc/pacman.conf'
+    kept, in_orinos = [], False
+    for line in config.read_text().splitlines(keepends=True):
+        section = re.fullmatch(r'\s*\[([^]]+)\]\s*(?:#.*)?', line.rstrip('\n'))
+        if section:
+            in_orinos = section[1] == 'orinos'
+        if not in_orinos:
+            kept.append(line)
+    text = ''.join(kept)
+    config.write_text(text.rstrip() + '\n\n[orinos]\n'
+                      'SigLevel = Optional TrustedOnly\n'
+                      f'Server = {url.rstrip("/")}\n')
 
 
 def _build_encryption(plan: dict, modification: DeviceModification
@@ -210,6 +341,16 @@ def _build_encryption(plan: dict, modification: DeviceModification
     )
 
 
+def validate_partition_ranges(ranges, minimum, maximum):
+    """Reject overlapping/out-of-bounds intervals before filesystem writes."""
+    previous_end = minimum
+    for start, length in sorted(ranges, key=lambda item: item[0]):
+        end = start + length
+        if start < previous_end or end <= start or end > maximum:
+            raise ValueError('Partitions overlap or exceed usable disk space')
+        previous_end = end
+
+
 def build_disk_layout(plan: dict) -> DiskLayoutConfiguration:
     disk_path = Path(plan['disk'])
     device = device_handler.get_device(disk_path)
@@ -226,6 +367,8 @@ def build_disk_layout(plan: dict) -> DiskLayoutConfiguration:
     # Keep 1 MiB free at the end: the backup GPT header lives there, and
     # archinstall rejects a partition that overlaps it.
     usable_end = disk_end.gpt_end()
+    ranges = ([] if wipe else
+              [(info.start, info.length) for info in device.partition_infos])
 
     for entry in plan['partitions']:
         mp = entry.get('mountpoint')
@@ -248,6 +391,7 @@ def build_disk_layout(plan: dict) -> DiskLayoutConfiguration:
                         limit = min(later)
                 length = (limit - start).align()
             fs_type = FilesystemType(entry['fs'])
+            ranges.append((start, length))
             flags = []
             # ESP flag makes archinstall mount the ESP in the target's
             # fstab; without it /boot stays unmounted after reboot.
@@ -263,13 +407,21 @@ def build_disk_layout(plan: dict) -> DiskLayoutConfiguration:
                 flags=flags,
                 mount_options=[],
             ))
-        else:  # 'existing' — keep data, just assign a mountpoint
+        elif entry['kind'] == 'existing' and not wipe:
             info = existing.get(entry['dev'])
             if info is None:
                 raise ValueError(
                     f'{entry["dev"]} is not a partition of {disk_path}')
             if not mountpoint:
                 continue  # untouched partition — not part of OrinOs
+            fs_name = info.fs_type.value if info.fs_type else ''
+            if mountpoint == Path('/boot') and (
+                    fs_name not in ('fat32', 'vfat') or
+                    info.length < Size(512, Unit.MiB, sector_size)):
+                raise ValueError('Existing /boot must be FAT32, at least 512 MiB')
+            if mountpoint in (Path('/'), Path('/home')) and fs_name not in (
+                    'ext4', 'btrfs', 'xfs', 'f2fs'):
+                raise ValueError('Existing root/home must use a Linux filesystem')
             flags = list(info.flags)
             if mountpoint == Path('/boot') \
                     and PartitionFlag.ESP not in flags:
@@ -288,7 +440,12 @@ def build_disk_layout(plan: dict) -> DiskLayoutConfiguration:
                 mountpoint=mountpoint,
                 mount_options=[],
             ))
+        else:
+            raise ValueError('Invalid partition kind or existing partition '
+                             'in erase-disk mode')
 
+    validate_partition_ranges(
+        ranges, Size(0, Unit.MiB, sector_size), usable_end)
     return DiskLayoutConfiguration(
         config_type=DiskLayoutType.Default,
         device_modifications=[modification],
@@ -413,6 +570,10 @@ def preflight(plan: dict, mountpoint: Path) -> str:
         check_encryption_support()
 
     mode = check_boot_mode()
+    if mode == 'bios':
+        raise PreflightError(
+            'The current partition layout requires UEFI. Reboot the live '
+            'medium in UEFI mode before installing.')
     boot_choice = plan.get('bootloader', 'grub')
     if boot_choice == 'systemd-boot' and mode == 'bios':
         raise PreflightError(
@@ -428,6 +589,20 @@ def preflight(plan: dict, mountpoint: Path) -> str:
             'This installer cannot install without a network connection. '
             'Connect the machine to the internet and start the installer '
             'again.')
+
+    for url in (
+            'https://geo.mirror.pkgbuild.com/core/os/x86_64/core.db',
+            plan['repo_url'].rstrip('/') + '/orinos.db',
+            *([plan['target_repo_url'].rstrip('/') + '/orinos.db']
+              if plan.get('target_repo_url') else [])):
+        # pacman expands these in Server=; urllib does not.
+        url = url.replace('$arch', 'x86_64').replace('$repo', 'orinos')
+        try:
+            request = urllib.request.Request(url, method='HEAD')
+            with urllib.request.urlopen(request, timeout=8):
+                pass
+        except (OSError, ValueError) as exc:
+            raise PreflightError(f'Repository is unavailable: {url}') from exc
 
     print(f'Pre-flight checks passed (firmware: {mode}, '
           f'target: {disk}, mountpoint: {mountpoint}).')
@@ -446,6 +621,9 @@ def unmount_all(mountpoint: Path) -> None:
 
 
 def main() -> None:
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupted)
     if len(sys.argv) != 2:
         print(__doc__)
         sys.exit(1)
@@ -481,12 +659,10 @@ def main() -> None:
     else:
         print(f'Dual-boot install on {plan["disk"]}: existing partitions '
               'assigned to OrinOs keep their data.')
-    fs_handler.perform_filesystem_operations()
-
-    mirror_list_handler = MirrorListHandler()
-    mirror_config = create_mirror_config(repo_url)
-
     try:
+        fs_handler.perform_filesystem_operations()
+        mirror_list_handler = MirrorListHandler()
+        mirror_config = create_mirror_config(repo_url)
         _install(plan, disk_config, mirror_list_handler, mirror_config,
                  repo_url, mountpoint, firmware)
     except BaseException:
@@ -553,7 +729,8 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
         kept = [ln for ln in (vconsole.read_text().splitlines()
                               if vconsole.is_file() else [])
                 if not ln.startswith('KEYMAP=')]
-        vconsole.write_text('\n'.join([f'KEYMAP={keyboard}'] + kept) + '\n')
+        vconsole.write_text('\n'.join(
+            [f'KEYMAP={CONSOLE_KEYMAPS[keyboard]}'] + kept) + '\n')
 
         localtime = target / 'etc/localtime'
         localtime.unlink(missing_ok=True)
@@ -577,7 +754,8 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
         # "<name> <charset>" (not the bare name), and en_US stays available
         # as a fallback for programs that do not ship the chosen locale.
         wanted = []
-        for loc in (locale, 'en_US.UTF-8'):
+        time_locale = 'en_GB.UTF-8' if plan['clock_24h'] else 'en_US.UTF-8'
+        for loc in (locale, 'en_US.UTF-8', time_locale):
             charset = loc.split('.', 1)[1].split('@')[0] \
                 if '.' in loc else 'UTF-8'
             line = f'{loc} {charset}'
@@ -692,6 +870,9 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
         # archinstall's User model has no shell field and useradd defaults
         # to bash; fish is in BASE_PACKAGES so make it the login shell.
         installation.arch_chroot(f'usermod -s /usr/bin/fish {username}')
+        installation.arch_chroot(
+            f'runuser -u {username} -- kwriteconfig6 --file plasma-localerc '
+            f'--group Formats --key LC_TIME {time_locale}')
 
         # orinos-branding places /etc/os-release + /etc/issue via a rule in
         # /etc/tmpfiles.d (higher precedence than Arch's /usr/lib rule, which
@@ -718,6 +899,12 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
             print(f'WARNING: could not set volume label: {r.stderr.strip()}',
                   file=sys.stderr)
 
+        installation.genfstab()
+        if plan.get('target_repo_url'):
+            configure_update_repo(target, plan['target_repo_url'])
+        elif repo_url.startswith('file://'):
+            print('WARNING: OrinOs packages use the ISO repository snapshot. '
+                  'Configure an HTTPS [orinos] repository for future updates.')
         verify_install(plan, mountpoint, firmware)
 
 
@@ -739,19 +926,40 @@ def verify_install(plan: dict, mountpoint: Path, firmware: str) -> None:
     check('root filesystem', ['test', '-d', str(mountpoint / 'etc')])
     check('user account', ['test', '-d',
                            str(mountpoint / f'home/{plan["user"]}')])
+    fstab = mountpoint / 'etc/fstab'
+    entries = []
+    if fstab.is_file():
+        entries = [line.split() for line in fstab.read_text().splitlines()
+                   if line.strip() and not line.lstrip().startswith('#')]
+    for mp in ('/', '/boot'):
+        if not any(len(row) >= 4 and row[1] == mp for row in entries):
+            problems.append(f'fstab has no {mp} entry')
 
     boot_choice = plan.get('bootloader', 'grub')
     if boot_choice == 'grub':
+        check('GRUB configuration', ['test', '-s',
+              str(mountpoint / 'boot/grub/grub.cfg')])
         if firmware == 'uefi':
-            check('GRUB EFI image',
+            check('GRUB EFI modules',
                   ['test', '-e', str(mountpoint / 'boot/grub/x86_64-efi')])
+            # grub-install uses --bootloader-id=GRUB. Its module directory
+            # alone is not a bootable EFI executable on the ESP.
+            loader = mountpoint / 'boot/EFI/GRUB/grubx64.efi'
+            if not loader.is_file() or loader.stat().st_size == 0:
+                problems.append('GRUB EFI executable is missing or empty')
         else:
             check('GRUB BIOS image',
                   ['test', '-e', str(mountpoint / 'boot/grub/i386-pc')])
     elif boot_choice == 'systemd-boot':
         check('systemd-boot loader',
               ['test', '-e', str(mountpoint /
-                                 'boot/EFI/systemd/systemd-bootx64.efi')])
+                                  'boot/EFI/systemd/systemd-bootx64.efi')])
+        if not list((mountpoint / 'boot/loader/entries').glob('*.conf')) \
+                and not list((mountpoint / 'boot/EFI/Linux').glob('*.efi')):
+            problems.append('systemd-boot has no boot entries or UKI')
+    elif boot_choice == 'refind':
+        if not list((mountpoint / 'boot/EFI').glob('**/refind_x64.efi')):
+            problems.append('rEFInd EFI loader is missing')
 
     if plan.get('encryption'):
         # The encrypt hook does `add_binary cryptsetup`; if cryptsetup was

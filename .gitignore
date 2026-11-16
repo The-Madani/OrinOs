@@ -28,3 +28,5 @@ packages/os/
 # Offline package cache: 700+ MB of .pkg.tar.zst rebuilt by
 # build-offline-cache.py from the host pacman cache, never committed.
 profiles/*/airootfs/opt/orinos-cache/
+packages/.orinos-build.*/
+packages/.orinos-repo.lock

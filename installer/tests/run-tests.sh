@@ -26,4 +26,5 @@ echo "== branding =="
 python3 "${TESTS_DIR}/test_branding.py"
 
 echo
+python3 "${TESTS_DIR}/test_repo_build.py"
 echo "All installer tests passed."

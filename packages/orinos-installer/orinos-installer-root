@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Fixed privileged entry point. Never accept a command or Python options.
+set -euo pipefail
+[[ $# -eq 4 ]] || exit 2
+case "$4" in wayland|xcb|'wayland;xcb') ;; *) exit 2 ;; esac
+exec env -i PATH=/usr/bin:/bin HOME=/root \
+    DISPLAY="$1" WAYLAND_DISPLAY="$2" XDG_RUNTIME_DIR="$3" \
+    QT_QPA_PLATFORM="$4" \
+    /usr/bin/python3 -I /usr/lib/orinos-installer/orinos_installer.py

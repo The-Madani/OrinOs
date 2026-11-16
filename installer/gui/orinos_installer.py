@@ -20,6 +20,23 @@ import subprocess
 import sys
 import threading
 import time
+import signal
+import tempfile
+import urllib.request
+from pathlib import Path
+
+UPDATE_REPO_CONFIG = Path('/etc/orinos/update-repo-url')
+
+
+def update_repo_url():
+    """Read the optional baked-in setting, also after privilege elevation."""
+    override = os.environ.get('ORINOS_UPDATE_REPO_URL', '').strip()
+    if override:
+        return override
+    try:
+        return UPDATE_REPO_CONFIG.read_text().strip()
+    except FileNotFoundError:
+        return ''
 
 from PySide6.QtCore import Qt, QTimer, QObject, Signal, QProcess
 from PySide6.QtGui import QFont, QIcon, QPixmap
@@ -251,6 +268,15 @@ LANGUAGES = {
         'verify_root': 'Select one Linux partition (ext4/btrfs/xfs/f2fs) for /.',
         'verify_unique': 'Each partition may only be used for one mountpoint.',
         'verify_overlap': 'Created partitions must fit in the chosen free space.',
+        'swap_manual': 'Use a swapfile or no swap with manual partitioning.',
+        'undo_partition': 'Undo last new partition',
+        'retry_network': 'Check connection again',
+        'hostname_invalid': 'Computer name must contain only letters, digits and hyphens (1–63 characters).',
+        'encrypt_existing': 'Encryption requires a new root partition. Use a new partition in free space or disable encryption.',
+        'encrypt_swap': 'Encrypted installations require a swapfile or no swap.',
+        'fullname_invalid': 'Full name cannot contain commas, colons, equals signs or line breaks.',
+        'plan_write_failed': 'Could not save the installation plan. Check free space and temporary-directory permissions, then try again. Installation has not started.',
+        'repo_snapshot': 'OrinOs packages will use the ISO snapshot; automatic OrinOs package updates require a configured HTTPS repository.',
         'verify_encrypt_missing': 'Encryption is enabled but no password was set.',
         'bootloader': 'Install bootloader to:',
         'encryption': 'Encryption',
@@ -425,6 +451,15 @@ LANGUAGES = {
         'verify_root': 'برای / یک پارتیشن لینوکسی (ext4/btrfs/xfs/f2fs) انتخاب کنید.',
         'verify_unique': 'هر پارتیشن فقط برای یک نقطه اتصال قابل استفاده است.',
         'verify_overlap': 'پارتیشن‌های جدید باید در فضای خالی انتخاب‌شده جا شوند.',
+        'swap_manual': 'در پارتیشن‌بندی دستی، فایل سوآپ یا بدون سوآپ را انتخاب کنید.',
+        'undo_partition': 'حذف آخرین پارتیشن جدید',
+        'retry_network': 'بررسی دوباره اتصال',
+        'hostname_invalid': 'نام رایانه باید ۱ تا ۶۳ حرف انگلیسی، رقم یا خط تیره باشد و با حرف یا رقم شروع و تمام شود.',
+        'encrypt_existing': 'رمزنگاری به پارتیشن ریشه جدید نیاز دارد؛ در فضای خالی پارتیشن بسازید یا رمزنگاری را غیرفعال کنید.',
+        'encrypt_swap': 'برای نصب رمزنگاری‌شده، فایل سوآپ یا بدون سوآپ را انتخاب کنید.',
+        'fullname_invalid': 'نام کامل نباید ویرگول انگلیسی، دونقطه، علامت مساوی یا خط جدید داشته باشد.',
+        'plan_write_failed': 'ذخیره برنامه نصب ممکن نشد. فضای خالی و مجوز پوشه موقت را بررسی کنید و دوباره تلاش کنید. نصب شروع نشده است.',
+        'repo_snapshot': 'بسته‌های اختصاصی OrinOs از نسخه داخل ISO استفاده می‌کنند؛ به‌روزرسانی خودکار آن‌ها به مخزن HTTPS تنظیم‌شده نیاز دارد.',
         'verify_encrypt_missing': 'رمزنگاری فعال است اما رمز عبور تعیین نشده.',
         'bootloader': 'نصب بوت‌لودر روی:',
         'encryption': 'رمزنگاری',
@@ -562,8 +597,8 @@ KEYBOARD_LAYOUTS = [
     ('us', 'English (US)'), ('gb', 'English (UK)'), ('de', 'German'),
     ('fr', 'French'), ('es', 'Spanish'), ('it', 'Italian'),
     ('ru', 'Russian'), ('ir', 'Persian (Iran)'), ('tr', 'Turkish'),
-    ('ara', 'Arabic'), ('brai', 'Brazilian Portuguese'),
-    ('canda', 'Canadian French'), ('jp', 'Japanese'), ('kr', 'Korean'),
+    ('ara', 'Arabic'), ('br', 'Brazilian Portuguese'),
+    ('ca', 'Canadian French'), ('jp', 'Japanese'), ('kr', 'Korean'),
     ('cn', 'Chinese'), ('in', 'Indian'), ('nl', 'Dutch'),
     ('se', 'Swedish'), ('ch', 'Swiss'), ('pl', 'Polish'),
 ]
@@ -681,7 +716,7 @@ def read_partitions(device):
     if disk_size_mib - cursor > 1:
         slot = f'{device} free [{len(parts)}]'
         rows.append(PartitionRow(
-            slot, disk_size_mib - cursor, 'freespace', '', LANG_FREE,
+            slot, disk_size_mib - cursor - 1, 'freespace', '', LANG_FREE,
             start_mib=cursor))
         free_starts[slot] = cursor
     return rows
@@ -702,13 +737,14 @@ def existing_usernames():
 
 
 def network_online():
-    """Cheap reachability probe: DNS resolve + TCP connect to a host."""
+    """Check HTTPS access to an actual Arch repository endpoint."""
     try:
-        probe = subprocess.run(
-            ['timeout', '3', 'getent', 'hosts', 'archlinux.org'],
-            capture_output=True, check=False)
-        return probe.returncode == 0 and bool(probe.stdout.strip())
-    except OSError:
+        request = urllib.request.Request(
+            'https://geo.mirror.pkgbuild.com/core/os/x86_64/core.db',
+            method='HEAD')
+        with urllib.request.urlopen(request, timeout=4) as response:
+            return response.status == 200
+    except (OSError, ValueError):
         return False
 
 
@@ -770,6 +806,7 @@ class InstallWorker(QObject):
         super().__init__(parent)
         self.cmd = cmd
         self.proc = None
+        self.cancelled = threading.Event()
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -778,7 +815,10 @@ class InstallWorker(QObject):
         try:
             self.proc = subprocess.Popen(
                 self.cmd, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, bufsize=1)
+                stderr=subprocess.STDOUT, text=True, bufsize=1,
+                start_new_session=True)
+            if self.cancelled.is_set():
+                self._terminate_group()
         except FileNotFoundError as exc:
             # The interpreter or the backend is missing; say which, because
             # the alternative is a run that "completes" with no explanation.
@@ -801,11 +841,19 @@ class InstallWorker(QObject):
                     self.log.emit(line)
         except Exception as exc:                       # noqa: BLE001
             self.log.emit(f'Lost contact with the backend: {exc!r}')
-        self.finished.emit(self.proc.wait())
+        code = self.proc.wait()
+        self.finished.emit(-signal.SIGTERM if self.cancelled.is_set() else code)
 
     def cancel(self):
+        self.cancelled.set()
+        self._terminate_group()
+
+    def _terminate_group(self):
         if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
 
 class DiskMap(QWidget):
@@ -910,6 +958,7 @@ class Wizard(QWidget):
         self.full_name = ''
         self.root_password = ''
         self.worker = None
+        self.install_running = False
         self._plan_file = None
         self.log_path = None
         self.stack = QStackedWidget()
@@ -961,22 +1010,26 @@ class Wizard(QWidget):
     def _capture_state(self):
         """Snapshot the wizard's answers so a rebuild does not lose them."""
         st = {
-            'disk_mode': self.disk_mode,
-            'desktop_variant': self.desktop_variant,
+            'disk_mode': 'auto' if self.rb_auto.isChecked() else 'manual',
+            'desktop_variant': 'full' if self.rb_desktop_full.isChecked() else 'minimal',
             'selected_device': self.selected_device,
             'manual_assignments': dict(self.manual_assignments),
             'created_partitions': list(self.created_partitions),
-            'timezone': self.timezone,
-            'clock_24h': self.clock_24h,
-            'keyboard': self.keyboard,
-            'encrypt': self.encrypt,
-            'encrypt_password': self.encrypt_password,
-            'swap_mode': self.swap_mode,
-            'swap_size_mib': self.swap_size_mib,
-            'autologin': self.autologin,
+            'timezone': self.tz_combo.currentText(),
+            'clock_24h': self.rb_clock_24.isChecked(),
+            'keyboard': self.kb_combo.currentData(),
+            'encrypt': self.rb_enc_luks.isChecked(),
+            'encrypt_password': self.enc_pass.text(),
+            'encrypt_confirm': self.enc_pass2.text(),
+            'swap_mode': ('none' if self.rb_swap_none.isChecked() else
+                          'partition' if self.rb_swap_part.isChecked() else 'swapfile'),
+            'swap_size_mib': self.swap_spin.value(),
+            'autologin': self.autologin_check.isChecked(),
             'full_name': self.full_name,
             'root_password': self.root_password,
             'install_ok': self.install_ok,
+            'root_fs': self.fs_combo.currentData(),
+            'bootloader': self.bootloader_combo.currentData(),
         }
         # Widgets that exist only once the pages have been built.
         for attr, key in (('username_edit', 'user'), ('password_edit', 'pw'),
@@ -995,8 +1048,6 @@ class Wizard(QWidget):
         """Push a captured state back into the freshly built widgets."""
         self.disk_mode = st['disk_mode']
         self.desktop_variant = st['desktop_variant']
-        self.manual_assignments = st['manual_assignments']
-        self.created_partitions = st['created_partitions']
         self.timezone = st['timezone']
         self.clock_24h = st['clock_24h']
         self.keyboard = st['keyboard']
@@ -1008,6 +1059,9 @@ class Wizard(QWidget):
         self.full_name = st['full_name']
         self.root_password = st['root_password']
         self.install_ok = st['install_ok']
+        self.fs_combo.setCurrentIndex(self.fs_combo.findData(st['root_fs']))
+        self.bootloader_combo.setCurrentIndex(
+            self.bootloader_combo.findData(st['bootloader']))
 
         if st.get('selected_device') and self.device_combo.count():
             idx = self.device_combo.findData(st['selected_device'])
@@ -1026,13 +1080,12 @@ class Wizard(QWidget):
         self.rb_manual.setChecked(self.disk_mode == 'manual')
         self.rb_enc_none.setChecked(not self.encrypt)
         self.rb_enc_luks.setChecked(self.encrypt)
-        if self.encrypt:
-            self.enc_pass.setText(self.encrypt_password)
-            self.enc_pass2.setText(self.encrypt_password)
+        self.enc_pass.setText(self.encrypt_password)
+        self.enc_pass2.setText(st['encrypt_confirm'])
         self.rb_swap_none.setChecked(self.swap_mode == 'none')
         self.rb_swap_part.setChecked(self.swap_mode == 'partition')
         self.rb_swap_file.setChecked(self.swap_mode == 'swapfile')
-        self.swap_spin.setValue(self.swap_size_mib or 8192)
+        self.swap_spin.setValue(self.swap_size_mib)
 
         self.rb_desktop_full.setChecked(self.desktop_variant == 'full')
         self.rb_desktop_minimal.setChecked(self.desktop_variant == 'minimal')
@@ -1049,6 +1102,8 @@ class Wizard(QWidget):
                 getattr(self, attr).setText(st[key])
 
         self.refresh_disk_page()
+        self.manual_assignments = st['manual_assignments']
+        self.created_partitions = st['created_partitions']
         self._probe_network()
         self._sync_assignment_column()
         self.stack.setCurrentIndex(0 if was_lang else max(1, index))
@@ -1269,6 +1324,9 @@ class Wizard(QWidget):
         self.net_label = QLabel('')
         self.net_label.setWordWrap(True)
         layout.addWidget(self.net_label)
+        retry = QPushButton(self.t['retry_network'])
+        retry.clicked.connect(self._probe_network)
+        layout.addWidget(retry)
 
         self._nav_row('welcome', self.show_location)
         QTimer.singleShot(150, self._probe_network)
@@ -1291,8 +1349,8 @@ class Wizard(QWidget):
         # there is nothing to install. Block the Next button rather than letting
         # the user walk into a failure on the disk page.
         self._next_welcome.setEnabled(ok)
-        if not ok:
-            self._next_welcome.setToolTip(self.t['net_missing_blocked'])
+        self._next_welcome.setToolTip(
+            '' if ok else self.t['net_missing_blocked'])
 
         mem_mib = 0
         try:
@@ -1378,7 +1436,7 @@ class Wizard(QWidget):
         device_row.addWidget(QLabel(self.t['device'] + ':'))
         self.device_combo = QComboBox()
         for path, model, mib in read_disks():
-            self.device_combo.addItem(f'{path} — {model} ({size_str(mib)})')
+            self.device_combo.addItem(f'{path} — {model} ({size_str(mib)})', path)
         device_row.addWidget(self.device_combo, stretch=1)
         layout.addLayout(device_row)
 
@@ -1416,6 +1474,9 @@ class Wizard(QWidget):
             b.clicked.connect(slot)
             manual_row.addWidget(b)
         manual_row.addStretch()
+        undo = QPushButton(self.t['undo_partition'])
+        undo.clicked.connect(self.undo_partition)
+        manual_row.addWidget(undo)
         self.verify_btn = QPushButton(self.t['verify'])
         self.verify_btn.setObjectName('primary')
         self.verify_btn.clicked.connect(self.verify_layout)
@@ -1517,7 +1578,10 @@ class Wizard(QWidget):
 
     def refresh_disk_page(self):
         self.disk_mode = 'auto' if self.rb_auto.isChecked() else 'manual'
-        cur = self.device_combo.currentText().split(' ')[0]
+        cur = self.device_combo.currentData()
+        if cur != self.selected_device:
+            self.manual_assignments.clear()
+            self.created_partitions.clear()
         self.selected_device = cur or None
         is_manual = self.disk_mode == 'manual'
         self.partition_table.setVisible(is_manual)
@@ -1526,7 +1590,7 @@ class Wizard(QWidget):
                   self.rb_swap_none, self.rb_swap_file, self.rb_swap_part,
                   self.swap_spin, self.verify_btn):
             b.setVisible(True)
-        if is_manual:
+        if is_manual and self.selected_device:
             rows = read_partitions(self.selected_device)
             self.partition_table.setRowCount(len(rows))
             for i, row in enumerate(rows):
@@ -1541,6 +1605,7 @@ class Wizard(QWidget):
                     item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
                     self.partition_table.setItem(i, j, item)
             self.disk_map.set_rows(rows)
+            self._sync_assignment_column()
         else:
             self.partition_table.setRowCount(0)
             self.disk_map.set_rows([])
@@ -1553,7 +1618,7 @@ class Wizard(QWidget):
 
     def assign_mountpoint(self, mountpoint):
         name = self._selected_row()
-        if not name or name.endswith(')'):
+        if not name or name in free_starts:
             return
         for other, mp in self.manual_assignments.items():
             if other != name and mp == mountpoint:
@@ -1569,23 +1634,25 @@ class Wizard(QWidget):
         self._sync_assignment_column(clear=True)
 
     def _sync_assignment_column(self, clear=False):
-        for name, mountpoint in self.manual_assignments.items():
-            for i in range(self.partition_table.rowCount()):
-                if self.partition_table.item(i, 0).text() == name:
-                    self.partition_table.item(i, 3).setText(mountpoint)
-        if clear:
-            for i in range(self.partition_table.rowCount()):
-                if self.partition_table.item(i, 0).text() == name:
-                    self.partition_table.item(i, 3).setText('')
+        for i in range(self.partition_table.rowCount()):
+            name = self.partition_table.item(i, 0).text()
+            self.partition_table.item(i, 3).setText(
+                self.manual_assignments.get(name, ''))
 
     def create_partition(self):
         name = self._selected_row()
-        if not name or not name.endswith(')'):
+        if not name or name not in free_starts:
             return
         row = next(
             (r for r in read_partitions(self.selected_device)
              if r.name == name), None)
         if row is None:
+            return
+        used = sum(p['size_mib'] for p in self.created_partitions
+                   if p['free_slot'] == name)
+        row.size_mib -= used
+        if row.size_mib <= 0:
+            self.disk_status.setText(self.t['verify_overlap'])
             return
         dlg = NewPartitionDialog(self, row, self.t)
         if dlg.exec() == QDialog.Accepted:
@@ -1597,31 +1664,59 @@ class Wizard(QWidget):
                 'mountpoint': mountpoint,
             })
             self.refresh_disk_page()
+            self.disk_status.setText(', '.join(
+                f"{p['mountpoint'] or '—'}: {size_str(p['size_mib'])}"
+                for p in self.created_partitions))
 
     def verify_layout(self):
-        boot = [n for n, m in self.manual_assignments.items() if m == '/boot']
-        root = [n for n, m in self.manual_assignments.items() if m == '/']
-        if len(set(self.manual_assignments)) != len(self.manual_assignments):
-            self.disk_status.setText(self.t['verify_unique'])
+        if not self.selected_device:
+            self.disk_status.setText(self.t['req_disk'])
             return False
         rows = read_partitions(self.selected_device)
-        fstype_of = {r.name: r.fstype for r in rows}
-        if len(boot) != 1 or fstype_of.get(boot[0], '') not in ('vfat', 'fat32'):
+        by_name = {r.name: r for r in rows}
+        assigned = []
+        for name, mp in self.manual_assignments.items():
+            row = by_name.get(name)
+            if row is None or row.is_free:
+                self.disk_status.setText(self.t['verify_unique'])
+                return False
+            assigned.append((mp, row.fstype, row.size_mib))
+        used = {}
+        for part in self.created_partitions:
+            slot = part['free_slot']
+            row = by_name.get(slot)
+            used[slot] = used.get(slot, 0) + part['size_mib']
+            if (row is None or not row.is_free or part['size_mib'] <= 0
+                    or used[slot] > row.size_mib):
+                self.disk_status.setText(self.t['verify_overlap'])
+                return False
+            assigned.append((part['mountpoint'], part['fstype'],
+                             part['size_mib']))
+        mounts = [mp for mp, _, _ in assigned if mp]
+        if len(mounts) != len(set(mounts)):
+            self.disk_status.setText(self.t['verify_unique'])
+            return False
+        boot = [p for p in assigned if p[0] == '/boot']
+        root = [p for p in assigned if p[0] == '/']
+        if (len(boot) != 1 or boot[0][1] not in ('vfat', 'fat32')
+                or boot[0][2] < 512):
             self.disk_status.setText(self.t['verify_esp'])
             return False
-        if len(root) != 1 or fstype_of.get(root[0], '') not in (
+        if len(root) != 1 or root[0][1] not in (
                 'ext4', 'btrfs', 'xfs', 'f2fs'):
             self.disk_status.setText(self.t['verify_root'])
             return False
-        if self.created_partitions:
-            used = sum(p['size_mib'] for p in self.created_partitions)
-            free = sum(r.size_mib for r in rows if r.is_free)
-            if used > free:
-                self.disk_status.setText(self.t['verify_overlap'])
-                return False
         self.disk_status.setText(self.t['verify_ok'])
         self.disk_status.setStyleSheet(f'color: {BRAND_TEAL};')
         return True
+
+    def undo_partition(self):
+        if self.created_partitions:
+            self.created_partitions.pop()
+        self.refresh_disk_page()
+        self.disk_status.setText(', '.join(
+            f"{p['mountpoint'] or '—'}: {size_str(p['size_mib'])}"
+            for p in self.created_partitions))
 
     def validate_disk(self):
         if not self.selected_device:
@@ -1637,6 +1732,12 @@ class Wizard(QWidget):
                 return
         # encryption password sanity
         if self.rb_enc_luks.isChecked():
+            if self.rb_swap_part.isChecked():
+                self.disk_status.setText(self.t['encrypt_swap'])
+                return
+            if self.disk_mode == 'manual' and '/' in self.manual_assignments.values():
+                self.disk_status.setText(self.t['encrypt_existing'])
+                return
             if self.enc_pass.text() != self.enc_pass2.text() or not self.enc_pass.text():
                 self.disk_status.setText(self.t['verify_encrypt_missing'])
                 self.disk_status.setStyleSheet('color: #e0a33e;')
@@ -1650,6 +1751,13 @@ class Wizard(QWidget):
             self.swap_size_mib = 0
         elif self.rb_swap_part.isChecked():
             self.swap_mode = 'partition'
+            self.swap_size_mib = self.swap_spin.value()
+            if self.disk_mode == 'manual':
+                self.disk_status.setText(self.t['swap_manual'])
+                return
+            if self.swap_size_mib <= 0:
+                self.disk_status.setText(self.t['verify_overlap'])
+                return
         else:
             self.swap_mode = 'swapfile'
             self.swap_size_mib = self.swap_spin.value()
@@ -1743,10 +1851,17 @@ class Wizard(QWidget):
     def validate_user(self):
         user = self.username_edit.text().strip()
         pw = self.password_edit.text()
+        if any(c in self.fullname_edit.text() for c in ':\n\r,='):
+            self.user_status.setText(self.t['fullname_invalid'])
+            return
         if not (user and pw and self.hostname_edit.text().strip()):
             self.user_status.setText(self.t['user_warn'])
             return
-        if not re.match(r'^[a-z][a-z0-9_-]*$', user):
+        if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?',
+                            self.hostname_edit.text().strip()):
+            self.user_status.setText(self.t['hostname_invalid'])
+            return
+        if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', user):
             self.user_status.setText(self.t['username_invalid'])
             return
         if user in existing_usernames():
@@ -1810,6 +1925,8 @@ class Wizard(QWidget):
                  f"{self.fs_combo.currentData()} · "
                  f"{self.label_edit.text().strip() or 'orinos'}"),
         ]
+        if not update_repo_url():
+            parts.append(line(self.t['warning'], self.t['repo_snapshot']))
         if self.disk_mode == 'auto':
             parts.append(line(
                 self.t['summary_disk'],
@@ -1880,6 +1997,8 @@ class Wizard(QWidget):
 
     def build_plan(self):
         """Serialize the wizard state into the backend's plan-JSON."""
+        if self.encrypt and self.swap_mode == 'partition':
+            raise ValueError(self.t['encrypt_swap'])
         partitions = []
         if self.disk_mode == 'auto':
             partitions = [
@@ -1889,15 +2008,24 @@ class Wizard(QWidget):
                  'fs': self.fs_combo.currentData(), 'mountpoint': '/'},
             ]
             if self.swap_mode == 'partition':
+                disk_mib = next(size for path, _, size in read_disks()
+                                if path == self.selected_device)
+                root_size = disk_mib - 1 - 513 - self.swap_size_mib
+                if self.swap_size_mib <= 0 or root_size <= 0:
+                    raise ValueError(self.t['verify_overlap'])
+                partitions[1]['size_mib'] = root_size
                 partitions.append(
-                    {'kind': 'create', 'start_mib': 0, 'size_mib': 0,
-                     'fs': 'linuxswap', 'mountpoint': None})
+                    {'kind': 'create', 'start_mib': 513 + root_size,
+                     'size_mib': self.swap_size_mib,
+                     'fs': 'linux-swap', 'mountpoint': None})
         else:
-            starts = {p['free_slot']: free_starts.get(p['free_slot'], 1)
-                      for p in self.created_partitions}
+            if not self.verify_layout():
+                raise ValueError(self.disk_status.text())
             read_partitions(self.selected_device)  # refresh free_starts
+            starts = dict(free_starts)
             for part in self.created_partitions:
-                start = free_starts.get(part['free_slot'], 1)
+                start = starts[part['free_slot']]
+                starts[part['free_slot']] += part['size_mib']
                 partitions.append({
                     'kind': 'create',
                     'start_mib': start,
@@ -1923,6 +2051,7 @@ class Wizard(QWidget):
             'hostname': self.hostname_edit.text().strip(),
             'timezone': self.timezone,
             'keyboard': self.keyboard,
+            'clock_24h': self.clock_24h,
             'locale': ('fa_IR.UTF-8' if self.lang == 'fa' else 'en_US.UTF-8'),
             'autologin': self.autologin,
             'swap': self.swap_mode,
@@ -1942,19 +2071,37 @@ class Wizard(QWidget):
                 if os.path.isdir('/orinos-repo/x86_64')
                 else 'http://192.168.122.1:8000/os/x86_64')
         plan['repo_url'] = repo_url
+        update_repo = update_repo_url()
+        if update_repo:
+            plan['target_repo_url'] = update_repo
         return plan
 
     def start_install(self):
+        try:
+            plan = self.build_plan()
+        except (ValueError, StopIteration) as exc:
+            QMessageBox.warning(self, self.t['error'], str(exc))
+            return
+        fd = None
+        try:
+            fd, plan_file = tempfile.mkstemp(prefix='orinos-plan-', suffix='.json')
+            # Track the file before writing any secrets, including failures
+            # in fdopen(), serialization, buffering and close().
+            self._plan_file = plan_file
+            fh = os.fdopen(fd, 'w')
+            fd = None  # The file object now owns the descriptor.
+            with fh:
+                json.dump(plan, fh)
+        except (OSError, ValueError, TypeError):
+            if fd is not None:
+                os.close(fd)
+            self._remove_plan()
+            QMessageBox.warning(self, self.t['error'], self.t['plan_write_failed'])
+            return
         self.stack.setCurrentIndex(7)
         self.progress_bar.setValue(0)
         self.stage_label.setText('')
         self.cancel_btn.setEnabled(True)
-        plan = self.build_plan()
-        plan_file = f'{os.environ.get("TMPDIR", "/tmp")}/orinos-plan.json'
-        with open(plan_file, 'w') as fh:
-            json.dump(plan, fh)
-        os.chmod(plan_file, 0o600)
-        self._plan_file = plan_file
         cmd = [sys.executable, BACKEND, plan_file]
         if os.geteuid() != 0:
             cmd = ['sudo', '--'] + cmd
@@ -1967,7 +2114,13 @@ class Wizard(QWidget):
         self.worker.log.connect(self.log_view.appendPlainText)
         self.worker.stage.connect(self._on_stage)
         self.worker.finished.connect(self._on_finished)
-        self.worker.start()
+        try:
+            self.install_running = True
+            self.worker.start()
+        except Exception:
+            self.install_running = False
+            self._remove_plan()
+            raise
 
     def _on_stage(self, name):
         # Advance the bar by the cumulative weight of finished stages so the
@@ -1998,7 +2151,6 @@ class Wizard(QWidget):
         file is left in place deliberately: it is the only evidence of what
         the backend did, and it costs a few kilobytes.
         """
-        path = f'/tmp/orinos-install-log-{int(time.time())}.txt'
         header = [
             f'=== OrinOs installer run ===',
             f'exit code : {code}',
@@ -2021,7 +2173,9 @@ class Wizard(QWidget):
         header += ['', '--- transcript ---']
 
         try:
-            with open(path, 'w') as fh:
+            fd, path = tempfile.mkstemp(prefix='orinos-install-log-',
+                                        suffix='.txt')
+            with os.fdopen(fd, 'w') as fh:
                 fh.write('\n'.join(header))
                 fh.write(self.log_view.toPlainText())
                 fh.write('\n')
@@ -2033,7 +2187,16 @@ class Wizard(QWidget):
             f'\nLog saved to {path}')
 
     def _on_finished(self, code):
+        self.install_running = False
         self.install_ok = code == 0
+        cancelled = code < 0 or code == 130
+        title = (self.t['done_title'] if code == 0 else
+                 self.t['stage_cancelled'] if cancelled else self.t['error'])
+        self.page_titles['done'].setText(title)
+        self.done_text.setText(
+            self.t['done_text'] if code == 0 else
+            self.t['cancelled'] if cancelled else self.t['install_failed'])
+        self.done_hint.setVisible(code == 0)
         self.cancel_btn.setEnabled(False)
         if self.install_ok:
             self.progress_bar.setValue(100)
@@ -2041,6 +2204,7 @@ class Wizard(QWidget):
         # Keep the plan and the transcript: the backend deletes its input on
         # success, and a run that failed in seconds needs something to read.
         self._save_log(code)
+        self._remove_plan()
         if code == 2:
             # Backend refused before writing anything (exit code 2 = a
             # pre-flight safety check). Nothing was changed, so going back to
@@ -2050,7 +2214,7 @@ class Wizard(QWidget):
             self.stack.setCurrentIndex(4)
             self.refresh_disk_page()
             return
-        if code < 0:
+        if code < 0 or code == 130:
             self.stage_label.setText(self.t['stage_cancelled'])
             self.log_view.appendPlainText(self.t['cancelled'])
             self.stack.setCurrentIndex(8)
@@ -2059,22 +2223,34 @@ class Wizard(QWidget):
             self.log_view.appendPlainText(self.t['install_failed'])
         self.stack.setCurrentIndex(8)
 
+    def _remove_plan(self):
+        if self._plan_file:
+            try:
+                os.unlink(self._plan_file)
+            except FileNotFoundError:
+                pass
+            self._plan_file = None
+
+    def closeEvent(self, event):
+        if self.install_running:
+            self.cancel_install()
+            event.ignore()
+            return
+        self._remove_plan()
+        event.accept()
+
     # ---------- page 8: done ----------
     def _build_done(self):
         layout = self._page('done', self.t['done_title'])
         text = QLabel(self.t['done_text'])
+        self.done_text = text
         text.setWordWrap(True)
         layout.addWidget(text)
         hint = QLabel(self.t['done_next'])
+        self.done_hint = hint
         hint.setWordWrap(True)
         hint.setStyleSheet(f'color: {BRAND_TEAL};')
         layout.addWidget(hint)
-        self.release_check = QCheckBox(self.t['release_notes'])
-        self.release_check.setChecked(True)
-        layout.addWidget(self.release_check)
-        self.reboot_check = QCheckBox(self.t['reboot_now'])
-        self.reboot_check.setChecked(False)
-        layout.addWidget(self.reboot_check)
         row = QHBoxLayout()
         quit_btn = QPushButton(self.t['quit'])
         quit_btn.clicked.connect(QApplication.quit)

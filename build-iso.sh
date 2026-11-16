@@ -13,6 +13,10 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 MODE="${1:-}"
+if [[ $EUID -eq 0 ]]; then
+    echo "Run this script as a normal user; sudo is used for mkarchiso." >&2
+    exit 1
+fi
 BUILD_DIR="${REPO_ROOT}/work"
 OUT_DIR="${REPO_ROOT}/out"
 
@@ -22,7 +26,7 @@ usage() {
 }
 
 [[ -n "${MODE}" ]] || usage
-[[ -d "${REPO_ROOT}/profiles/${MODE}" ]] || {
+[[ "${MODE}" == desktop || "${MODE}" == terminal ]] || {
     echo "Unknown mode '${MODE}'. Available: terminal, desktop" >&2
     exit 1
 }
@@ -37,11 +41,13 @@ fi
 
 # Rebuild the repo unconditionally when package sources are newer than
 # the built database, so the ISO never embeds a stale repository.
-NEWEST_SRC=$(find "${REPO_ROOT}/packages" -name PKGBUILD \
+NEWEST_SRC=$(find "${REPO_ROOT}/installer" "${REPO_ROOT}"/packages/orinos-* \
+    -type f ! -path '*/src/*' ! -path '*/pkg/*' \
+    ! -path '*/__pycache__/*' ! -name '*.pkg.tar.*' \
     -newer "${REPO_ROOT}/packages/os/x86_64/orinos.db.tar.gz" 2>/dev/null \
-    | head -1)
+    -print -quit)
 if [[ -n "${NEWEST_SRC}" ]]; then
-    echo "==> PKGBUILD changed (${NEWEST_SRC}); rebuilding repo"
+    echo "==> Package source changed (${NEWEST_SRC}); rebuilding repo"
     (cd "${REPO_ROOT}/packages" && ./build-repo.sh)
 fi
 
@@ -68,6 +74,7 @@ EMBED_DIR="${PROFILE}/airootfs/opt/orinos-repo"
 mkdir -p "${EMBED_DIR}/x86_64"
 cp "${REPO_ROOT}/packages/os/x86_64/"*.pkg.tar.zst "${EMBED_DIR}/x86_64/"
 cp "${REPO_ROOT}/packages/os/x86_64/orinos.db.tar.gz" "${EMBED_DIR}/x86_64/"
+ln -s orinos.db.tar.gz "${EMBED_DIR}/x86_64/orinos.db"
 
 # The [orinos] Server line in the profile pacman.conf points at
 # /orinos-repo — a path that exists inside the live system but NOT on the
@@ -90,7 +97,7 @@ echo "==> Assembled ${MODE} profile at ${PROFILE}"
 cd "${PROFILE}"
 
 mkdir -p "${OUT_DIR}"
-mkarchiso -v -w "${BUILD_DIR}/mkarchiso-${MODE}" \
+sudo mkarchiso -v -w "${BUILD_DIR}/mkarchiso-${MODE}" \
     -o "${OUT_DIR}" "${PROFILE}"
 
 echo "==> Done. ISO in ${OUT_DIR}"

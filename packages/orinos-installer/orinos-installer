@@ -7,7 +7,8 @@
 # alongside). When already root, run directly.
 set -euo pipefail
 
-LOG=/tmp/orinos-installer.log
+umask 077
+LOG=$(mktemp "${TMPDIR:-/tmp}/orinos-installer-launch.XXXXXXXX.log")
 log() { printf '%s orinos-installer: %s\n' "$(date +%T)" "$*" >>"$LOG"; }
 
 if [[ ${EUID} -eq 0 ]]; then
@@ -24,13 +25,10 @@ for helper in pkexec lxqt-sudo kde-sudo; do
                 # context so Qt finds the session (X11 or Wayland — the
                 # live session runs Wayland, so XDG_RUNTIME_DIR is what
                 # actually carries the display socket).
-                exec pkexec env \
-                    DISPLAY="${DISPLAY:-:0}" \
-                    WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
-                    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
-                    QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}" \
-                    /usr/bin/python3 \
-                    /usr/lib/orinos-installer/orinos_installer.py "$@"
+                exec pkexec /usr/bin/orinos-installer-root \
+                    "${DISPLAY:-:0}" "${WAYLAND_DISPLAY:-wayland-0}" \
+                    "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
+                    "${QT_QPA_PLATFORM:-wayland;xcb}"
                 ;;
             *)
                 exec "${helper}" /usr/bin/python3 \

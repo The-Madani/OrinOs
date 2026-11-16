@@ -10,10 +10,18 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 REPO_DIR="os/x86_64"
-# Start from a clean output directory: repo-add only appends, so stale
-# packages (older pkgrel builds) would otherwise linger in the database.
-rm -rf os
-mkdir -p "$REPO_DIR"
+# Serialize publishers; build on the same filesystem for directory renames.
+exec 9> .orinos-repo.lock
+flock -n 9 || { echo "Another repository build is running" >&2; exit 1; }
+STAGING=$(mktemp -d "$PWD/.orinos-build.XXXXXXXX")
+cleanup() {
+    if [[ -d "$STAGING/previous" && ! -e "$REPO_DIR" ]]; then
+        mv "$STAGING/previous" "$REPO_DIR"
+    fi
+    rm -rf "$STAGING"
+}
+trap cleanup EXIT
+mkdir -p "$STAGING/repo" os
 
 for pkg in orinos-*/; do
     [ -d "$pkg" ] || continue
@@ -22,10 +30,27 @@ for pkg in orinos-*/; do
     # -d skips dependency resolution: the [orinos] packages declare
     # runtime deps (archinstall, pyside6) that only exist inside the
     # OrinOs live environment, not on the build host.
-    (cd "$pkg" && makepkg -f --noconfirm -d)
-    cp "$pkg"/*.pkg.tar.zst "$REPO_DIR/"
+    mkdir -p "$STAGING/$name"
+    # Build from a clean staging directory, including canonical Python sources.
+    cp "$pkg"/PKGBUILD "$STAGING/$name/"
+    while IFS= read -r source; do
+        [[ -n "$source" ]] || continue
+        cp "$pkg/$source" "$STAGING/$name/"
+    done < <(cd "$pkg" && bash -c 'source PKGBUILD; printf "%s\n" "${source[@]}"' |
+             grep -vE '^(install.py|orinos_installer.py)$')
+    if [[ "$name" == orinos-installer ]]; then
+        cp ../installer/install.py "$STAGING/$name/"
+        cp ../installer/gui/orinos_installer.py "$STAGING/$name/"
+    fi
+    (cd "$STAGING/$name" && makepkg -f --noconfirm -d)
+    cp "$STAGING/$name/"*.pkg.tar.zst "$STAGING/repo/"
 done
 
 echo "==> Creating repository database"
-repo-add "$REPO_DIR/orinos.db.tar.gz" "$REPO_DIR"/*.pkg.tar.zst
+repo-add "$STAGING/repo/orinos.db.tar.gz" "$STAGING/repo/"*.pkg.tar.zst
+# Only replace the published repository after every package and DB succeeded.
+if [[ -e "$REPO_DIR" ]]; then
+    mv "$REPO_DIR" "$STAGING/previous"
+fi
+mv "$STAGING/repo" "$REPO_DIR"
 echo "==> Done. Repository at packages/os/x86_64"

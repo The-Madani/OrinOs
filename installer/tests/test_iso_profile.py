@@ -9,6 +9,8 @@ message about a boot loader, which is a long way from the cause.
 import subprocess  # noqa: E402
 import sys
 import tempfile  # noqa: E402
+import shutil
+import os
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
@@ -115,6 +117,30 @@ for step, needle, why in [
 ]:
     check(f'build-iso.sh {step}', needle in build_iso,
           f'missing: {why} would be dropped')
+
+with tempfile.TemporaryDirectory() as tmp:
+    checkout = Path(tmp)
+    shutil.copy2(REPO / 'build-iso.sh', checkout)
+    shutil.copytree(REPO / 'profiles', checkout / 'profiles', symlinks=True)
+    shutil.copytree(REPO / 'packages/os', checkout / 'packages/os',
+                    symlinks=True)
+    (checkout / 'installer').mkdir()
+    (checkout / 'packages/orinos-installer').mkdir()
+    bindir = checkout / 'bin'
+    bindir.mkdir()
+    (bindir / 'sudo').write_text('#!/bin/sh\nexec "$@"\n')
+    (bindir / 'mkarchiso').write_text('#!/bin/sh\nexit 0\n')
+    for executable in bindir.iterdir():
+        executable.chmod(0o755)
+    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}')
+    for mode in MODES:
+        result = subprocess.run(['bash', str(checkout / 'build-iso.sh'), mode],
+                                env=env, capture_output=True, text=True)
+        check(f'{mode}: actual profile assembly succeeds',
+              result.returncode == 0, result.stderr)
+        embedded = checkout / f'work/{mode}-profile/airootfs/opt/orinos-repo/x86_64'
+        check(f'{mode}: embedded database resolves by pacman name',
+              (embedded / 'orinos.db').is_file())
 
 print()
 if failures:

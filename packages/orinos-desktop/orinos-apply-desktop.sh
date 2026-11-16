@@ -23,8 +23,8 @@ if [[ ! -f "/usr/share/color-schemes/${SCHEME}.colors" ]]; then
 fi
 
 # kdeglobals carries the colour scheme, icon theme and widget style.
-kwriteconfig --file kdeglobals --group KDE --key ColorScheme "${SCHEME}"
-kwriteconfig --file kdeglobals --group Icons --key Theme breeze
+plasma-apply-colorscheme "${SCHEME}"
+kwriteconfig6 --file kdeglobals --group Icons --key Theme breeze
 log "colour scheme set to ${SCHEME}"
 
 if ! command -v plasma-apply-wallpaperimage >/dev/null 2>&1; then
@@ -52,6 +52,7 @@ if [[ "${applied}" == yes ]]; then
     log "wallpaper applied via plasma-apply-wallpaperimage"
 else
     log "WARNING: the wallpaper could not be applied"
+    exit 1
 fi
 
 log "done"
