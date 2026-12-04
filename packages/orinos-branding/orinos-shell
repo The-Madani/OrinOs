@@ -1,0 +1,3 @@
+#!/usr/bin/env sh
+# OrinOs shell entry point. Fish remains the maintained upstream engine.
+exec /usr/bin/fish "$@"

@@ -2,17 +2,22 @@
 
 pkgname=orinos-desktop
 pkgver=0.1.0
-pkgrel=5
-pkgdesc="OrinOs Plasma desktop look: wallpaper and colour scheme"
+pkgrel=6
+pkgdesc="OrinOs Plasma theme, Kitty configuration and desktop defaults"
 arch=('any')
 license=('GPL-3.0-only')
-depends=('plasma-workspace')
-optdepends=('breeze: default Plasma theme and icon set'
-            'kdeplasma-wallpapers: alternative wallpapers in the chooser')
+depends=('plasma-workspace' 'breeze' 'breeze-icons' 'sddm' 'kitty' 'fish'
+         'noto-fonts' 'orinos-branding')
+optdepends=('konsole: alternative terminal with an OrinOs profile')
 source=("OrinOs.colors" "OrinOsDark.colors" "wallpaper.png"
         "orinos-apply-desktop.sh" "orinos-desktop.service"
-        "metadata.json" "kdeglobals")
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+        "metadata.json" "kdeglobals" "lookandfeel.json" "lookandfeel.defaults"
+        "panel-layout.js" "kitty.conf" "konsolerc" "OrinOs.profile"
+        "OrinOs.colorscheme" "kscreenlockerrc" "sddm.qml" "sddm-theme.conf"
+        "sddm-metadata.desktop" "sddm.conf")
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP'
+            'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP'
+            'SKIP' 'SKIP' 'SKIP')
 
 package() {
     # Plasma picks wallpapers from a KPackage directory (so the chooser shows
@@ -41,4 +46,20 @@ package() {
     # reboot: useradd copies /etc/skel, so drop a preset there too.
     install -Dm644 "${srcdir}/kdeglobals" \
         "${pkgdir}/etc/skel/.config/kdeglobals"
+    install -Dm644 "${srcdir}/lookandfeel.json" \
+        "${pkgdir}/usr/share/plasma/look-and-feel/org.orinos.desktop/metadata.json"
+    install -Dm644 "${srcdir}/lookandfeel.defaults" \
+        "${pkgdir}/usr/share/plasma/look-and-feel/org.orinos.desktop/contents/defaults"
+    install -Dm644 "${srcdir}/panel-layout.js" \
+        "${pkgdir}/usr/share/plasma/look-and-feel/org.orinos.desktop/contents/layouts/org.kde.plasma.desktop-layout.js"
+    install -Dm644 "${srcdir}/kitty.conf" "${pkgdir}/etc/skel/.config/kitty/kitty.conf"
+    install -Dm644 "${srcdir}/kitty.conf" "${pkgdir}/usr/share/orinos-desktop/kitty.conf"
+    install -Dm644 "${srcdir}/konsolerc" "${pkgdir}/etc/skel/.config/konsolerc"
+    install -Dm644 "${srcdir}/OrinOs.profile" "${pkgdir}/usr/share/konsole/OrinOs.profile"
+    install -Dm644 "${srcdir}/OrinOs.colorscheme" "${pkgdir}/usr/share/konsole/OrinOs.colorscheme"
+    install -Dm644 "${srcdir}/kscreenlockerrc" "${pkgdir}/etc/skel/.config/kscreenlockerrc"
+    install -Dm644 "${srcdir}/sddm.qml" "${pkgdir}/usr/share/sddm/themes/orinos/Main.qml"
+    install -Dm644 "${srcdir}/sddm-theme.conf" "${pkgdir}/usr/share/sddm/themes/orinos/theme.conf"
+    install -Dm644 "${srcdir}/sddm-metadata.desktop" "${pkgdir}/usr/share/sddm/themes/orinos/metadata.desktop"
+    install -Dm644 "${srcdir}/sddm.conf" "${pkgdir}/etc/sddm.conf.d/20-orinos-theme.conf"
 }

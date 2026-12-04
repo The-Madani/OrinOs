@@ -6,12 +6,14 @@ archinstall is stubbed out so the module imports on a build host that has no
 installer environment. This exercises the safety layer: pre-flight checks,
 package ordering and the encrypted-root wiring.
 """
-import importlib.util
+import io
+from contextlib import nullcontext
 import subprocess
 import sys
 import types
 from pathlib import Path
 from unittest.mock import patch, MagicMock
+from backend_fixture import load_backend
 
 BACKEND = Path(__file__).resolve().parent.parent / 'install.py'
 failures = []
@@ -24,44 +26,7 @@ def check(label, condition, detail=''):
         failures.append(label)
 
 
-def stub_archinstall():
-    names = [
-        'archinstall', 'archinstall.lib', 'archinstall.lib.disk',
-        'archinstall.lib.disk.device_handler',
-        'archinstall.lib.disk.filesystem', 'archinstall.lib.installer',
-        'archinstall.lib.mirror', 'archinstall.lib.mirror.mirror_handler',
-        'archinstall.lib.models', 'archinstall.lib.models.device',
-        'archinstall.lib.models.mirrors', 'archinstall.lib.models.users',
-        'archinstall.lib.models.bootloader',
-    ]
-    for name in names:
-        sys.modules.setdefault(name, types.ModuleType(name))
-
-    def mk(module, *attrs):
-        mod = sys.modules[module]
-        for attr in attrs:
-            setattr(mod, attr, type(attr, (), {}))
-        return mod
-
-    mk('archinstall.lib.disk.device_handler', 'device_handler')
-    mk('archinstall.lib.disk.filesystem', 'FilesystemHandler')
-    mk('archinstall.lib.installer', 'Installer')
-    mk('archinstall.lib.mirror.mirror_handler', 'MirrorListHandler')
-    mk('archinstall.lib.models.device', 'DeviceModification',
-       'DiskEncryption', 'DiskLayoutConfiguration', 'DiskLayoutType',
-       'EncryptionType', 'FilesystemType', 'ModificationStatus',
-       'PartitionFlag', 'PartitionModification', 'PartitionType', 'Size',
-       'Unit')
-    mk('archinstall.lib.models.mirrors', 'CustomRepository',
-       'MirrorConfiguration', 'SignCheck', 'SignOption')
-    mk('archinstall.lib.models.users', 'Password', 'User')
-    mk('archinstall.lib.models.bootloader', 'Bootloader')
-
-
-stub_archinstall()
-spec = importlib.util.spec_from_file_location('orinos_backend', BACKEND)
-backend = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(backend)
+backend = load_backend()
 
 # --- the safety layer exists ------------------------------------------------
 for fn in ('preflight', 'verify_install', 'unmount_all', 'check_not_busy',
@@ -96,6 +61,9 @@ with tempfile.TemporaryDirectory() as tmp:
     plan = backend.load_plan(path)
     check('load_plan fills in defaults', plan['desktop'] == 'full'
           and plan['bootloader'] == 'grub', str(plan))
+    path.write_text(json.dumps(dict(good, install_mode='offline')))
+    check('load_plan accepts offline mode',
+          backend.load_plan(path)['install_mode'] == 'offline')
 
     path.write_text(json.dumps(dict(good, desktop='kde')))
     try:
@@ -200,21 +168,172 @@ with tempfile.TemporaryDirectory() as tmp:
               '[options]\nArchitecture = auto', '[core]\nInclude =',
               '[extra]\nInclude =')))
     with patch.object(backend, 'check_not_busy'), \
+            patch.object(backend, 'check_target_disk'), \
             patch.object(backend, 'check_target_empty'), \
             patch.object(backend, 'check_boot_mode', return_value='uefi'), \
-            patch.object(backend.urllib.request, 'urlopen',
-                         return_value=MagicMock()) as open_url:
+            patch.object(backend, 'arch_repositories_reachable',
+                         return_value=True), \
+            patch.object(backend, 'repository_available',
+                         return_value=True) as repo_available:
         backend.preflight(dict(
             good, disk=str(path), target_repo_url=url), target)
         check('preflight expands pacman repository URL variables',
-              open_url.call_args_list[-1].args[0].full_url ==
+              repo_available.call_args_list[-1].args[0] ==
               'https://example.test/orinos/x86_64/orinos.db')
-        open_url.side_effect = OSError('repository unavailable')
+        repo_available.return_value = False
         try:
             backend.preflight(dict(good, disk=str(path)), target)
             check('preflight rejects unavailable repositories', False)
         except backend.PreflightError:
             check('preflight rejects unavailable repositories', True)
+
+    order = []
+    with patch.object(backend, 'check_not_busy'), \
+            patch.object(backend, 'check_target_disk'), \
+            patch.object(backend, 'check_target_empty'), \
+            patch.object(backend, 'check_boot_mode', return_value='uefi'), \
+            patch.object(backend, 'repository_available',
+                         side_effect=lambda _url: order.append('local') or True), \
+            patch.object(backend, 'arch_repositories_reachable',
+                         side_effect=lambda: order.append('network') or True):
+        backend.preflight(dict(good, disk=str(path),
+                               repo_url='file:///synthetic/orinos'), target)
+    check('file repository is checked before internet reachability',
+          order == ['local', 'network'], str(order))
+
+    # A blocked first mirror must not be reported as "no internet".
+    class FakeResponse:
+        def __init__(self, status):
+            self.status = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    responses = [OSError('timeout'), FakeResponse(200)]
+
+    def fake_urlopen(request, timeout=None):
+        item = responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    with patch.object(backend.urllib.request, 'urlopen',
+                      side_effect=fake_urlopen):
+        check('backend falls back to the next Arch mirror',
+              backend.arch_repositories_reachable() is True)
+
+    with patch.object(backend.urllib.request, 'urlopen',
+                      side_effect=OSError('timeout')):
+        check('backend reports offline only when every mirror fails',
+              backend.arch_repositories_reachable() is False)
+
+    with tempfile.TemporaryDirectory() as repo:
+        repo_path = Path(repo)
+        repo_url = f'file://{repo_path}'
+        database = repo_path / 'orinos.db'
+        check('a missing file:// repository is rejected',
+              backend.repository_available(f'{repo_url}/missing') is False)
+        check('an empty file:// repository directory is rejected',
+              backend.repository_available(repo_url) is False)
+        (repo_path / 'other.db').write_bytes(b'unrelated database fixture')
+        check('a database for another repository is rejected',
+              backend.repository_available(repo_url) is False)
+        database.mkdir()
+        check('a directory named orinos.db is rejected',
+              backend.repository_available(repo_url) is False)
+        database.rmdir()
+        database.touch()
+        check('an empty orinos.db is rejected',
+              backend.repository_available(repo_url) is False)
+        database.write_bytes(b'OrinOs database fixture')
+        check('a file:// repository with a database is accepted',
+              backend.repository_available(repo_url) is True)
+        check('a file cannot be used as a repository directory',
+              backend.repository_available(f'{repo_url}/orinos.db') is False)
+        with patch.object(Path, 'open', side_effect=PermissionError('denied')):
+            check('an unreadable local database is rejected without crashing',
+                  backend.repository_available(repo_url) is False)
+        database.unlink()
+        archive = repo_path / 'orinos.db.tar.gz'
+        archive.write_bytes(b'OrinOs database archive fixture')
+        database.symlink_to(archive.name)
+        check('the repo-add database symlink is accepted',
+              backend.repository_available(repo_url) is True)
+        archive.unlink()
+        check('a dangling database symlink is rejected',
+              backend.repository_available(repo_url) is False)
+
+        with patch.object(backend, 'check_not_busy'), \
+                patch.object(backend, 'check_target_disk'), \
+                patch.object(backend, 'check_target_empty'), \
+                patch.object(backend, 'check_boot_mode', return_value='uefi'), \
+                patch.object(backend, 'arch_repositories_reachable',
+                             return_value=True):
+            try:
+                backend.preflight(dict(good, disk=str(path), repo_url=repo_url),
+                                  target)
+                check('preflight rejects a broken local repository', False)
+            except backend.PreflightError as exc:
+                check('preflight rejects a broken local repository',
+                      repo_url in str(exc), str(exc))
+
+    with patch.object(backend.urllib.request, 'urlopen',
+                      return_value=FakeResponse(404)):
+        check('an HTTP repository that answers 404 is rejected',
+              backend.repository_available('https://example.test/orinos.db')
+              is False)
+    with patch.object(backend.urllib.request, 'urlopen',
+                      return_value=FakeResponse(200)):
+        check('an HTTP repository that answers 200 is accepted',
+              backend.repository_available('https://example.test/orinos.db')
+              is True)
+    for error in (OSError('timeout'), ValueError('invalid URL')):
+        with patch.object(backend.urllib.request, 'urlopen', side_effect=error):
+            check(f'an HTTP repository failure ({type(error).__name__}) is rejected',
+                  backend.repository_available('https://example.test/orinos.db')
+                  is False)
+
+    with patch.object(backend, 'check_not_busy'), \
+            patch.object(backend, 'check_target_disk'), \
+            patch.object(backend, 'check_target_empty'), \
+            patch.object(backend, 'check_boot_mode', return_value='uefi'), \
+            patch.object(backend, 'arch_repositories_reachable',
+                         return_value=False), \
+            patch.object(backend, 'repository_available', return_value=True):
+        try:
+            backend.preflight(dict(good, disk=str(path)), target)
+            check('preflight rejects a machine with no internet', False)
+        except backend.PreflightError as exc:
+            check('preflight rejects a machine with no internet',
+                  'No internet connection' in str(exc), str(exc))
+
+# A preflight refusal must stop main before any installation work starts.
+with patch.object(backend.sys, 'argv', [str(BACKEND), 'synthetic-plan.json']), \
+        patch.object(backend.os, 'geteuid', return_value=0), \
+        patch.object(backend.signal, 'signal'), \
+        patch.object(backend, 'installation_lock', return_value=nullcontext()), \
+        patch.object(backend, 'load_plan', return_value=good), \
+        patch.object(backend, 'preflight',
+                     side_effect=backend.PreflightError('test refusal')), \
+        patch.object(backend, 'build_disk_layout') as build_layout, \
+        patch.object(backend, 'FilesystemHandler') as filesystem, \
+        patch.object(backend, '_install') as install, \
+        patch.object(backend.sys, 'stderr', new_callable=io.StringIO) as errors:
+    try:
+        backend.main()
+        check('a preflight refusal exits with code 2', False)
+    except SystemExit as exc:
+        check('a preflight refusal exits with code 2', exc.code == 2)
+    check('a preflight refusal reports its reason',
+          'PREFLIGHT FAILED: test refusal' in errors.getvalue())
+    check('a preflight refusal never creates a disk layout',
+          not build_layout.called)
+    check('a preflight refusal never creates a filesystem handler',
+          not filesystem.called)
+    check('a preflight refusal never starts installation', not install.called)
 
 # Use the actual kbd parser without accessing/changing the running console.
 for desktop, console in backend.CONSOLE_KEYMAPS.items():

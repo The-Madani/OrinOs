@@ -41,16 +41,23 @@ packages/             OrinOs package sources (PKGBUILDs)
 4. ~~Distribution configuration~~
 5. ~~Branding~~
 6. ~~Installer evaluation + PoC (archinstall library — PASSED)~~; graphical frontend implemented
-7. Automated testing
+7. Automated testing — local regression suite available; automated VM coverage pending
 8. CI/CD
 9. First public release
 10. Long-term maintenance
 
 ## Requirements
 
-Building the ISO requires Arch Linux with `archiso` installed; testing
-requires a VM (`virt-manager`/`qemu` with `edk2-ovmf`). Building the PoC
+Building the ISO requires Arch Linux with `archiso` installed; boot and
+installation testing requires a VM (`virt-manager`/`qemu` with `edk2-ovmf`). Building the PoC
 repository requires `makepkg`/`repo-add` (`base-devel`).
+
+## Tests
+
+Run `./installer/tests/run-tests.sh` for the local regression suite. It runs
+without root, a network connection, a target disk or prebuilt ISO/packages.
+See [docs/TESTING.md](docs/TESTING.md) for host dependencies, an isolated
+Python environment, coverage and the VM integration checks still required.
 
 ## License
 

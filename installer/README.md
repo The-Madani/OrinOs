@@ -53,6 +53,24 @@ A dedicated unencrypted swap partition is rejected in both the GUI and
 backend. Desktop keyboard layouts (XKB) are mapped separately to Linux
 console keymaps; layouts with no console equivalent use US on the console.
 
+### Installation safety
+
+A process lock serializes installers sharing `/mnt` and the live package
+configuration. Disk-scanning library imports occur only after the lock and
+initial safety checks. Plan, layout and repository configuration failures
+stop before formatting; disk use is checked again immediately before writes.
+Only writable whole block disks are accepted, and an existing mounted target
+or symlink is refused. Input validation rejects NUL passwords, malformed
+repository URLs and invalid time zones before installation.
+
+The selected console keymap is passed into the base installation before its
+initramfs is generated. Target filesystems are unmounted after success as well
+as failure and interruption. Cleanup failure prevents a success result;
+failure-path cleanup preserves the original error and prints a warning.
+The graphical network check runs in a background thread, with a pending state
+and retry control. See [testing](../docs/TESTING.md) for local regressions and
+the separate VM procedure.
+
 ### Optional future OrinOs updates
 
 No hosted service is required or enabled by default. The installed system
@@ -87,9 +105,15 @@ done.
 - Ships packaged as `orinos-installer` (`/usr/bin/orinos-installer`,
   desktop entry "Install OrinOs", polkit rule for the passwordless live
   user).
-- The repo URL is resolved automatically: `ORINOS_REPO_URL` env var →
-  the offline `file:///orinos-repo` embedded in the live ISO → the VM
-  test host fallback.
+- The repo URL is resolved automatically: direct-launch `ORINOS_REPO_URL` →
+  `/etc/orinos/repo-url` → `file:///orinos-repo/x86_64` when the embedded
+  repository exists. No VM-specific host address is assumed. Packaged launches
+  use the config file because privilege elevation clears environment variables.
+  Without a configured OrinOs repository, the installer reports a clear error.
+- When there is no network but `/orinos-offline/x86_64` is present, the GUI
+  selects offline mode. The backend verifies its manifest and all package
+  archives before disk writes; a locally-present directory alone does not
+  prove that the repository is complete.
 
 ## Status — backend verified (2026-09-24)
 

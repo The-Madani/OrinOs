@@ -2,12 +2,12 @@
 
 pkgname=orinos-branding
 pkgver=0.4.0
-pkgrel=1
-pkgdesc="OrinOs distribution identity files (PoC)"
+pkgrel=2
+pkgdesc="OrinOs identity and customized Fish shell defaults"
 arch=('any')
 license=('GPL-3.0-only')
-source=("os-release" "issue" "orinos-branding.conf" "orinos.ascii" "config.jsonc" "config.fish" "logo.png")
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+source=("os-release" "issue" "orinos-branding.conf" "orinos.ascii" "config.jsonc" "config.fish" "logo.png" "orinos-shell" "fish_prompt.fish" "grub-bg.png")
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 package() {
     # /etc/os-release, /etc/issue and even /usr/share/factory/etc/* are
@@ -32,4 +32,8 @@ package() {
 
     # Short, quiet fish config (clears the verbose default greeting).
     install -Dm644 "${srcdir}/config.fish" "${pkgdir}/etc/fish/conf.d/orinos.fish"
+    install -Dm644 "${srcdir}/fish_prompt.fish" \
+        "${pkgdir}/usr/share/fish/vendor_functions.d/fish_prompt.fish"
+    install -Dm755 "${srcdir}/orinos-shell" "${pkgdir}/usr/bin/orinos-shell"
+    install -Dm644 "${srcdir}/grub-bg.png" "${pkgdir}/usr/share/backgrounds/orinos-grub.png"
 }

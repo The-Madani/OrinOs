@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Live-session desktop bootstrap for the OrinOs ISO.
+#
+# The shared orinos-apply-desktop script talks to plasmashell over the session
+# bus, so a session that has not finished starting ignores it. The live medium
+# autologins and starts this unit very early; waiting for the shell and
+# retrying is what makes the OrinOs wallpaper appear on the live desktop
+# instead of the stock Plasma background.
+set -u
+
+WALLPAPER="${ORINOS_WALLPAPER:-/usr/share/backgrounds/orinos.png}"
+APPLY="${ORINOS_APPLY_DESKTOP:-/usr/bin/orinos-apply-desktop}"
+STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/orinos"
+MARKER="${STATE_DIR}/desktop-v1"
+
+log() { printf 'orinos-live-desktop: %s\n' "$*" >&2; }
+
+# Already applied in this home; keep whatever the user changed afterwards.
+if [[ -f "${MARKER}" ]]; then
+    exit 0
+fi
+
+# plasmashell creates the containments the wallpaper lives in, so wait for it
+# (up to two minutes on a slow VM) instead of racing start-up.
+shell_up=no
+for _ in $(seq 1 60); do
+    if pgrep -x plasmashell >/dev/null 2>&1; then
+        shell_up=yes
+        break
+    fi
+    sleep 2
+done
+if [[ "${shell_up}" != yes ]]; then
+    log "plasmashell did not start; leaving the stock background"
+    exit 1
+fi
+# Let the shell finish its first paint before asking it to change.
+sleep 3
+
+# Full OrinOs look first (colours, icons, panel and wallpaper).
+if [[ -x "${APPLY}" ]] && "${APPLY}"; then
+    exit 0
+fi
+
+# The shared script can stop at an earlier cosmetic step; the background is the
+# visible part, so set it directly as a fallback.
+log "full look failed; applying the wallpaper directly"
+for attempt in 1 2 3 4 5; do
+    if plasma-apply-wallpaperimage "${WALLPAPER}" -f preserveAspectCrop; then
+        log "wallpaper applied on attempt ${attempt}"
+        exit 0
+    fi
+    sleep 2
+done
+log "wallpaper could not be applied"
+exit 1

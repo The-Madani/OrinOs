@@ -5,9 +5,10 @@ PartOf=graphical-session.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/orinos-apply-desktop
+# Waits for plasmashell before talking to it: the live session starts early.
+ExecStart=/usr/local/bin/orinos-live-desktop
 RemainAfterExit=yes
-TimeoutSec=30
+TimeoutSec=180
 
 [Install]
 WantedBy=default.target

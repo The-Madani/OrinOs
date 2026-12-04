@@ -33,56 +33,123 @@ A file:// repo_url is copied into the installed system, so the target's
 pacman.conf keeps consuming the [orinos] repository after reboot.
 """
 
+from __future__ import annotations
+
 import json
+from contextlib import contextmanager
+import fcntl
 import os
 import re
 import shlex
 import shutil
+import tempfile
 import subprocess
 import sys
 import signal
+import stat
 import urllib.request
 import pwd
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from archinstall.lib.disk.device_handler import device_handler
-from archinstall.lib.disk.filesystem import FilesystemHandler
-from archinstall.lib.installer import Installer
-from archinstall.lib.mirror.mirror_handler import MirrorListHandler
-from archinstall.lib.models.device import (
-    DeviceModification,
-    DiskEncryption,
-    DiskLayoutConfiguration,
-    DiskLayoutType,
-    EncryptionType,
-    FilesystemType,
-    ModificationStatus,
-    PartitionFlag,
-    PartitionModification,
-    PartitionType,
-    Size,
-    Unit,
-)
-from archinstall.lib.models.mirrors import (
-    CustomRepository,
-    MirrorConfiguration,
-    SignCheck,
-    SignOption,
-)
-from archinstall.lib.models.users import Password, User
-from archinstall.lib.models.bootloader import Bootloader
+# Available next to this file both in the package and the source checkout.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from offline_repo import OFFLINE_REPO, pacman_config, verify_repository
+
+INSTALL_LOCK_PATH = Path('/run/orinos-installer.lock')
+_library_loaded = False
+
+
+def load_installation_library() -> None:
+    """Import the disk-scanning library only while main owns the install lock."""
+    global _library_loaded, device_handler, FilesystemHandler, Installer
+    global MirrorListHandler, DeviceModification, DiskEncryption
+    global DiskLayoutConfiguration, DiskLayoutType, EncryptionType, FilesystemType
+    global ModificationStatus, PartitionFlag, PartitionModification, PartitionType
+    global Size, Unit, CustomRepository, MirrorConfiguration, SignCheck, SignOption
+    global Password, User, Bootloader, LocaleConfiguration
+    if _library_loaded:
+        return
+    from archinstall.lib.disk.device_handler import device_handler
+    from archinstall.lib.disk.filesystem import FilesystemHandler
+    from archinstall.lib.installer import Installer
+    from archinstall.lib.mirror.mirror_handler import MirrorListHandler
+    from archinstall.lib.models.device import (
+        DeviceModification, DiskEncryption, DiskLayoutConfiguration,
+        DiskLayoutType, EncryptionType, FilesystemType, ModificationStatus,
+        PartitionFlag, PartitionModification, PartitionType, Size, Unit,
+    )
+    from archinstall.lib.models.mirrors import (
+        CustomRepository, MirrorConfiguration, SignCheck, SignOption,
+    )
+    from archinstall.lib.models.users import Password, User
+    from archinstall.lib.models.bootloader import Bootloader
+    from archinstall.lib.models.locale import LocaleConfiguration
+    _library_loaded = True
+
+# Arch endpoints used only to answer "is this machine online at all?".
+# A single mirror is not a connectivity test: geo.mirror.pkgbuild.com is
+# unreachable on some networks (IPv6-only or blocked), and treating that as
+# offline stops an otherwise working install. Each URL is tried in turn.
+ARCH_REPO_CHECK_URLS = [
+    'https://geo.mirror.pkgbuild.com/core/os/x86_64/core.db',
+    'https://mirrors.edge.kernel.org/archlinux/core/os/x86_64/core.db',
+    'https://archlinux.org/',
+    'https://mirror.rackspace.com/archlinux/core/os/x86_64/core.db',
+]
+
+
+def arch_repositories_reachable():
+    """Return True when any Arch endpoint answers over HTTPS."""
+    for url in ARCH_REPO_CHECK_URLS:
+        try:
+            request = urllib.request.Request(url, method='HEAD')
+            with urllib.request.urlopen(request, timeout=3) as response:
+                if response.status == 200:
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def repository_available(url):
+    """Check the OrinOs repository before touching the disk.
+
+    A file:// repository directory must expose the nonempty, readable
+    orinos.db that pacman will request. Follow repo-add's normal symlink,
+    but do not accept another repository's database or a broken link.
+    HTTP(S) URLs point at orinos.db and use a HEAD request.
+    """
+    if url.startswith('file:///'):
+        database = Path(unquote(urlsplit(url).path)) / 'orinos.db'
+        try:
+            if not database.is_file():
+                return False
+            with database.open('rb') as stream:
+                return bool(stream.read(1))
+        except (OSError, ValueError):
+            return False
+    try:
+        request = urllib.request.Request(url, method='HEAD')
+        with urllib.request.urlopen(request, timeout=8) as response:
+            return response.status == 200
+    except (OSError, ValueError):
+        return False
+
 
 BASE_PACKAGES = [
     'base',
     'linux',
     'linux-firmware',
     'grub',
+    'os-prober',
     'efibootmgr',
     'networkmanager',
     'openssh',
     'sudo',
     'fish',
+    'kitty',
     'sddm',
     'fastfetch',
     'orinos-branding',
@@ -134,8 +201,8 @@ def load_plan(path: Path) -> dict:
         if key not in plan:
             raise ValueError(f'plan is missing required key: {key}')
     plan.setdefault('desktop', 'full')
-    if plan['desktop'] not in DESKTOP_PACKAGES:
-        raise ValueError(f'unknown desktop variant: {plan["desktop"]}')
+    if not isinstance(plan['desktop'], str) or plan['desktop'] not in DESKTOP_PACKAGES:
+        raise ValueError('unknown desktop variant')
     plan.setdefault('install_mode', 'online')
     plan.setdefault('timezone', 'UTC')
     plan.setdefault('keyboard', 'us')
@@ -179,13 +246,16 @@ CONSOLE_KEYMAPS = {
 def _validate_plan(plan: dict) -> None:
     """Reject values that are later interpolated into commands or files.
 
-    The plan comes from a GUI or is hand-written; none of these fields may
-    carry whitespace, quotes or shell metacharacters.
+    The plan comes from a GUI or is hand-written. Reject invalid types and
+    values before filesystem operations, without logging password contents.
     """
     for key in ('user', 'hostname', 'locale', 'timezone', 'keyboard',
-                'disk', 'password', 'repo_url', 'full_name', 'root_password'):
+                'disk', 'password', 'repo_url', 'full_name', 'root_password',
+                'disk_label'):
         if not isinstance(plan.get(key), str):
             raise ValueError(f'{key} must be a string')
+        if '\x00' in plan[key]:
+            raise ValueError(f'{key} must not contain NUL characters')
     for key in ('wipe', 'autologin', 'clock_24h'):
         if type(plan.get(key)) is not bool:
             raise ValueError(f'{key} must be a boolean')
@@ -193,14 +263,13 @@ def _validate_plan(plan: dict) -> None:
         'bootloader': ('grub', 'systemd-boot', 'refind', 'none'),
         'swap': ('none', 'swapfile', 'partition'),
         'root_fs': ('ext4', 'btrfs', 'xfs', 'f2fs'),
-        'install_mode': ('online',),
+        'install_mode': ('online', 'offline'),
     }.items():
         if plan.get(key) not in choices:
             raise ValueError(f'unsupported {key}')
     if not plan['password']:
         raise ValueError('password must not be empty')
-    if not plan['repo_url'].startswith(('file:///', 'https://', 'http://')):
-        raise ValueError('unsupported repository URL')
+    validate_repo_url(plan['repo_url'])
     partitions = plan.get('partitions')
     if not isinstance(partitions, list) or not partitions:
         raise ValueError('partitions must be a non-empty list')
@@ -230,7 +299,7 @@ def _validate_plan(plan: dict) -> None:
                 raise ValueError('swap cannot have a mountpoint')
         elif entry.get('kind') == 'existing' and not plan['wipe']:
             dev = entry.get('dev')
-            if not isinstance(dev, str) or not dev.startswith('/dev/') or dev in devices:
+            if not valid_device_path(dev) or dev in devices:
                 raise ValueError('invalid or duplicate existing device')
             devices.add(dev)
             if mp == '/' and plan.get('encryption'):
@@ -255,13 +324,19 @@ def _validate_plan(plan: dict) -> None:
         raise ValueError(f'invalid locale: {plan["locale"]!r}')
     if not TZ_RE.fullmatch(plan['timezone']):
         raise ValueError(f'invalid timezone: {plan["timezone"]!r}')
-    if not KEYMAP_RE.match(plan['keyboard']):
+    try:
+        ZoneInfo(plan['timezone'])
+    except (ValueError, ZoneInfoNotFoundError):
+        raise ValueError('unknown timezone') from None
+    if not KEYMAP_RE.fullmatch(plan['keyboard']):
         raise ValueError(f'invalid keyboard layout: {plan["keyboard"]!r}')
-    if not str(plan['disk']).startswith('/dev/'):
+    if not valid_device_path(plan['disk']):
         raise ValueError(f'disk must be a /dev path: {plan["disk"]!r}')
     full_name = plan.get('full_name') or ''
     if any(c in full_name for c in ':\n\r,='):
         raise ValueError('full_name must not contain : , = or newlines')
+    if any(ord(c) < 32 or ord(c) == 127 for c in plan['disk_label']):
+        raise ValueError('disk_label must not contain control characters')
     for key in ('password', 'root_password'):
         value = plan.get(key) or ''
         if '\n' in value or '\r' in value:
@@ -274,6 +349,8 @@ def _validate_plan(plan: dict) -> None:
                            not isinstance(enc.get('password'), str) or
                            not enc['password']):
         raise ValueError('encryption requires a non-empty password')
+    if enc and any(c in enc['password'] for c in '\x00\r\n'):
+        raise ValueError('encryption password must not contain NUL or newlines')
     if enc and (plan['swap'] == 'partition' or any(
             p.get('fs') == 'linux-swap' for p in partitions)):
         raise ValueError('Encrypted installations require a swapfile or no swap')
@@ -284,21 +361,44 @@ def _validate_plan(plan: dict) -> None:
         validate_update_repo_url(update_url)
 
 
-def validate_update_repo_url(url: str) -> None:
+def valid_device_path(path) -> bool:
+    return (isinstance(path, str) and
+            re.fullmatch(r'/dev/[A-Za-z0-9_./:+-]+', path) is not None and
+            '..' not in Path(path).parts)
+
+
+def validate_repo_url(url: str, *, update: bool = False) -> None:
     """Do not allow configuration lines or credentials in a repository URL."""
+    message = ('target_repo_url must be an HTTPS repository URL' if update else
+               'repo_url must be an HTTP(S) or absolute file repository URL')
     if (not isinstance(url, str) or
+            not url.startswith(('https://',) if update else
+                               ('https://', 'http://', 'file:///')) or
             any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)):
-        raise ValueError('target_repo_url must be an HTTPS repository URL')
+        raise ValueError(message)
     try:
         parsed = urlsplit(url)
         _ = parsed.port  # Accessing this property validates the port.
-        valid = (parsed.scheme == 'https' and parsed.hostname and
-                 parsed.username is None and parsed.password is None and
-                 not parsed.fragment and not parsed.query)
+        valid = (parsed.scheme in (('https',) if update else ('https', 'http')) and
+                 parsed.hostname and
+                  parsed.username is None and parsed.password is None and
+                  not parsed.fragment and not parsed.query)
+        if not update and parsed.scheme == 'file':
+            path = unquote(parsed.path)
+            valid = (url.startswith('file:///') and not parsed.netloc and
+                     path.startswith('/') and path != '/' and
+                     '..' not in Path(path).parts and
+                     not any(c.isspace() or ord(c) < 32 or ord(c) == 127
+                             for c in path) and
+                     not parsed.fragment and not parsed.query)
     except ValueError:
         valid = False
     if not valid:
-        raise ValueError('target_repo_url must be an HTTPS repository URL')
+        raise ValueError(message)
+
+
+def validate_update_repo_url(url: str) -> None:
+    validate_repo_url(url, update=True)
 
 
 def configure_update_repo(target: Path, url: str) -> None:
@@ -316,6 +416,27 @@ def configure_update_repo(target: Path, url: str) -> None:
     config.write_text(text.rstrip() + '\n\n[orinos]\n'
                       'SigLevel = Optional TrustedOnly\n'
                       f'Server = {url.rstrip("/")}\n')
+
+
+def configure_grub_identity(target: Path, *, dual_boot: bool) -> None:
+    """Set identity before grub-mkconfig; preserve unrelated kernel options."""
+    path = target / 'etc/default/grub'
+    if not path.is_file():
+        return
+    settings = {
+        'GRUB_DISTRIBUTOR': '"OrinOs"',
+        'GRUB_BACKGROUND': '"/usr/share/backgrounds/orinos-grub.png"',
+        'GRUB_COLOR_NORMAL': '"light-gray/black"',
+        'GRUB_COLOR_HIGHLIGHT': '"cyan/black"',
+    }
+    if dual_boot:
+        settings['GRUB_DISABLE_OS_PROBER'] = 'false'
+    text = path.read_text()
+    for key, value in settings.items():
+        text, count = re.subn(rf'(?m)^\s*{key}=.*$', f'{key}={value}', text)
+        if not count:
+            text = text.rstrip() + f'\n{key}={value}\n'
+    path.write_text(text)
 
 
 def _build_encryption(plan: dict, modification: DeviceModification
@@ -480,6 +601,71 @@ class PreflightError(RuntimeError):
     """A pre-flight safety check failed; nothing has been written yet."""
 
 
+@contextmanager
+def installation_lock():
+    """Serialize installers sharing /mnt and the live pacman configuration.
+
+    Keep the lock file in place: unlinking a locked inode allows a third
+    process to acquire a new file while another process still holds the old one.
+    """
+    fd = None
+    try:
+        try:
+            fd = os.open(INSTALL_LOCK_PATH, os.O_CREAT | os.O_RDWR |
+                         os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise PreflightError('The installer lock is not a regular file.')
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise PreflightError(
+                'Cannot acquire the installer lock; another installer may be '
+                'running or the lock is inaccessible.') from exc
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+@contextmanager
+def preserve_live_pacman_config(enabled: bool, path=Path('/etc/pacman.conf')):
+    """Restore the live pacman configuration even if offline setup fails."""
+    if not enabled:
+        yield None
+        return
+    path = Path(path)
+    try:
+        original = path.read_text()
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError as exc:
+        raise PreflightError(f'Cannot preserve the live pacman configuration: {exc}') from exc
+    try:
+        yield original
+    finally:
+        fd, temporary = tempfile.mkstemp(prefix='.orinos-pacman-', dir=path.parent)
+        try:
+            with os.fdopen(fd, 'w') as stream:
+                stream.write(original)
+            os.chmod(temporary, mode)
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+
+def target_pacman_config(original: str, repo_url: str) -> str:
+    """Restore normal Arch repositories and retain the selected local snapshot."""
+    kept = []
+    in_orinos = False
+    for line in original.splitlines():
+        section = re.fullmatch(r'\s*\[([^]]+)\]\s*(?:#.*)?', line)
+        if section:
+            in_orinos = section[1] == 'orinos'
+        if not in_orinos:
+            kept.append(line)
+    return ('\n'.join(kept).rstrip() + '\n\n[orinos]\n'
+            'SigLevel = Optional\n'
+            f'Server = {repo_url.rstrip("/")}\n')
+
+
 def run(cmd: list) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
@@ -488,6 +674,15 @@ def findmnt_value(mountpoint: Path, column: str) -> str:
     """Single findmnt column for the filesystem mounted at `mountpoint`."""
     proc = run(['findmnt', '-n', '-o', column, '--target', str(mountpoint)])
     return proc.stdout.strip() if proc.returncode == 0 else ''
+
+
+def check_target_disk(disk: str) -> None:
+    """Only a writable whole block disk may be partitioned."""
+    if not Path(disk).is_block_device():
+        raise PreflightError('The installation target must be a block disk.')
+    proc = run(['lsblk', '-dnro', 'TYPE,RO', disk])
+    if proc.returncode != 0 or [row.split() for row in proc.stdout.splitlines()] != [['disk', '0']]:
+        raise PreflightError('The installation target must be a writable whole disk.')
 
 
 def check_not_busy(disk: str) -> None:
@@ -504,10 +699,11 @@ def check_not_busy(disk: str) -> None:
 
     mounted = []
     holders = []
-    for line in proc.stdout.splitlines():
+    lines = proc.stdout.splitlines()
+    if not lines or any(len(line.split()) < 2 for line in lines):
+        raise PreflightError(f'lsblk returned no usable device information for {disk}.')
+    for line in lines:
         fields = line.split()
-        if len(fields) < 2:
-            continue
         name, kind, mounts = fields[0], fields[1], fields[2:]
         # lsblk lists the disk's *children*; anything that is neither the
         # disk itself nor a plain partition is a stacked device on top of
@@ -529,6 +725,8 @@ def check_not_busy(disk: str) -> None:
 
 def check_target_empty(mountpoint: Path) -> None:
     """A stale /mnt from an aborted run must not be reused silently."""
+    if mountpoint.is_symlink() or mountpoint.is_mount():
+        raise PreflightError(f'{mountpoint} is already mounted or is a symbolic link.')
     if not mountpoint.exists():
         return
     entries = [p for p in mountpoint.iterdir() if p.name not in ('lost+found',)]
@@ -554,11 +752,20 @@ def check_encryption_support() -> None:
             'used. Reinstall without encryption or add the package.')
 
 
+def installation_packages(plan: dict) -> list[str]:
+    """Packages the live resolver must find for this selected installation."""
+    packages = ['base', 'sudo', 'linux-firmware', 'mkinitcpio', 'linux']
+    packages.extend(BASE_PACKAGES)
+    packages.extend(desktop_packages(plan.get('desktop', 'full')))
+    if plan.get('encryption'):
+        packages.extend(PRE_INITRAMFS_PACKAGES)
+    return sorted(set(packages))
+
+
 def preflight(plan: dict, mountpoint: Path) -> str:
     """Run every safety check before a single byte is written."""
     disk = plan['disk']
-    if not Path(disk).exists():
-        raise PreflightError(f'Target disk {disk} does not exist.')
+    check_target_disk(disk)
 
     # Both modes: partitioning or formatting under a mounted filesystem
     # corrupts it, and dual-boot still rewrites the partition table.
@@ -584,40 +791,74 @@ def preflight(plan: dict, mountpoint: Path) -> str:
             'Encrypted root requires UEFI firmware for the bootloader to '
             'unlock it at boot; this machine is in BIOS mode.')
 
-    if plan.get('install_mode', 'online') == 'offline':
-        raise PreflightError(
-            'This installer cannot install without a network connection. '
-            'Connect the machine to the internet and start the installer '
-            'again.')
+    install_mode = plan.get('install_mode', 'online')
+    repo_urls = [plan['repo_url']]
+    if plan.get('target_repo_url'):
+        if install_mode == 'offline':
+            raise PreflightError(
+                'Offline installation cannot configure an HTTPS update repository.')
+        repo_urls.append(plan['target_repo_url'])
 
-    for url in (
-            'https://geo.mirror.pkgbuild.com/core/os/x86_64/core.db',
-            plan['repo_url'].rstrip('/') + '/orinos.db',
-            *([plan['target_repo_url'].rstrip('/') + '/orinos.db']
-              if plan.get('target_repo_url') else [])):
+    # Local repositories are checked first. The offline archive repository is
+    # separate from the OrinOs snapshot and must resolve every package chosen
+    # for this plan before any target disk can be modified.
+    if install_mode == 'offline':
+        repo_path = (Path(unquote(urlsplit(plan['repo_url']).path)).resolve()
+                     if plan['repo_url'].startswith('file:///') else None)
+        if repo_path != OFFLINE_REPO.resolve():
+            raise PreflightError(
+                'Offline installation must use the verified local package repository.')
+        try:
+            verify_repository(OFFLINE_REPO,
+                              requested=installation_packages(plan))
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise PreflightError(
+                f'Offline package repository is unavailable or incomplete: {exc}') from exc
+
+    for url in repo_urls:
         # pacman expands these in Server=; urllib does not.
         url = url.replace('$arch', 'x86_64').replace('$repo', 'orinos')
-        try:
-            request = urllib.request.Request(url, method='HEAD')
-            with urllib.request.urlopen(request, timeout=8):
-                pass
-        except (OSError, ValueError) as exc:
-            raise PreflightError(f'Repository is unavailable: {url}') from exc
+        if url.startswith('file:///'):
+            if not repository_available(url):
+                raise PreflightError(f'Repository is unavailable: {url}')
+        elif install_mode == 'online' and url.startswith(('https://', 'http://')):
+            url = url.rstrip('/') + '/orinos.db'
+            # Network reachability is checked below, before this remote HEAD.
+
+    if install_mode == 'online':
+        if not arch_repositories_reachable():
+            raise PreflightError(
+                'No internet connection detected. Connect the machine to the '
+                'internet and start the installer again.')
+        for url in repo_urls:
+            if url.startswith(('https://', 'http://')):
+                url = url.replace('$arch', 'x86_64').replace('$repo', 'orinos')
+                url = url.rstrip('/') + '/orinos.db'
+                if not repository_available(url):
+                    raise PreflightError(f'Repository is unavailable: {url}')
 
     print(f'Pre-flight checks passed (firmware: {mode}, '
           f'target: {disk}, mountpoint: {mountpoint}).')
     return mode
 
 
-def unmount_all(mountpoint: Path) -> None:
-    """Best-effort teardown so a failed run does not leave a half-mounted
-    /mnt behind. Never raises: it runs on the error path."""
+def unmount_all(mountpoint: Path, *, strict: bool = False) -> None:
+    """Unmount the target; preserve the original error on failed installs."""
     try:
-        subprocess.run(
+        mounted = run(['findmnt', '-rn', '-o', 'TARGET', '--mountpoint', str(mountpoint)])
+        if mounted.returncode == 1:
+            return  # Formatting may have failed before the first mount.
+        if mounted.returncode != 0:
+            raise RuntimeError('Cannot inspect target mounts during cleanup.')
+        result = subprocess.run(
             ['umount', '-R', str(mountpoint)],
             capture_output=True, text=True, check=False, timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        pass
+        if result.returncode != 0:
+            raise RuntimeError(f'Cannot unmount {mountpoint}: {result.stderr.strip()}')
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        if strict:
+            raise RuntimeError(f'Target cleanup failed: {exc}') from exc
+        print(f'WARNING: target cleanup failed: {exc}', file=sys.stderr)
 
 
 def main() -> None:
@@ -637,48 +878,60 @@ def main() -> None:
         print('This installer must run as root.', file=sys.stderr)
         sys.exit(1)
 
-    plan = load_plan(Path(sys.argv[1]))
-    repo_url = plan['repo_url']
     mountpoint = Path('/mnt')
 
     # Every destructive check runs before anything is written, so a refusal
     # leaves the machine exactly as it was.
     stage('preparing')
     try:
-        firmware = preflight(plan, mountpoint)
+        try:
+            plan = load_plan(Path(sys.argv[1]))
+        except (OSError, ValueError) as exc:
+            raise PreflightError(str(exc)) from exc
+        repo_url = plan['repo_url'].replace('$arch', 'x86_64').replace('$repo', 'orinos')
+        with installation_lock():
+            try:
+                firmware = preflight(plan, mountpoint)
+                load_installation_library()
+                disk_config = build_disk_layout(plan)
+                mirror_list_handler = MirrorListHandler()
+                mirror_config = create_mirror_config(repo_url)
+                fs_handler = FilesystemHandler(disk_config)
+                # Network checks and library discovery can take time. A desktop
+                # automount during that interval must still stop disk writes.
+                check_not_busy(plan['disk'])
+            except Exception as exc:
+                raise PreflightError(str(exc)) from exc
+
+            with preserve_live_pacman_config(
+                    plan.get('install_mode') == 'offline') as original_pacman_config:
+                stage('partitioning')
+                if plan['wipe']:
+                    print(f'WARNING: erasing {plan["disk"]} completely.')
+                else:
+                    print(f'Dual-boot install on {plan["disk"]}: existing partitions '
+                          'assigned to OrinOs keep their data.')
+                try:
+                    fs_handler.perform_filesystem_operations()
+                    _install(plan, disk_config, mirror_list_handler, mirror_config,
+                             repo_url, mountpoint, firmware,
+                             original_pacman_config=original_pacman_config)
+                except BaseException:
+                    # Include Ctrl-C / SIGTERM, without hiding the original failure.
+                    unmount_all(mountpoint)
+                    raise
+                else:
+                    # archinstall's context syncs logs but does not unmount the target.
+                    unmount_all(mountpoint, strict=True)
     except PreflightError as exc:
         print(f'PREFLIGHT FAILED: {exc}', file=sys.stderr)
         sys.exit(2)
-
-    disk_config = build_disk_layout(plan)
-
-    stage('partitioning')
-    fs_handler = FilesystemHandler(disk_config)
-    if plan['wipe']:
-        print(f'WARNING: erasing {plan["disk"]} completely.')
-    else:
-        print(f'Dual-boot install on {plan["disk"]}: existing partitions '
-              'assigned to OrinOs keep their data.')
-    try:
-        fs_handler.perform_filesystem_operations()
-        mirror_list_handler = MirrorListHandler()
-        mirror_config = create_mirror_config(repo_url)
-        _install(plan, disk_config, mirror_list_handler, mirror_config,
-                 repo_url, mountpoint, firmware)
-    except BaseException:
-        # (BaseException so Ctrl-C mid-pacstrap is cleaned up as well.)
-        # The Installer context manager already unmounts on a clean exit, but
-        # a hard failure (or a KeyboardInterrupt mid-pacstrap) can leave the
-        # tree mounted. Tear it down so a retry starts from a clean slate
-        # instead of hitting the "target is not empty" pre-flight check.
-        unmount_all(mountpoint)
-        raise
     stage('done')
     print('OrinOs install finished. Check for warnings above, then reboot.')
 
 
 def _install(plan, disk_config, mirror_list_handler, mirror_config,
-             repo_url, mountpoint, firmware):
+             repo_url, mountpoint, firmware, *, original_pacman_config=None):
     """Run the installation inside the archinstall Installer context."""
     # base_packages replaces archinstall's default set, so the defaults
     # (base, sudo, linux-firmware, mkinitcpio) have to be repeated here.
@@ -693,6 +946,13 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
         kernels=['linux'],
     ) as installation:
         installation.set_mirrors(mirror_list_handler, mirror_config)
+        if plan.get('install_mode') == 'offline':
+            repo_path = Path(unquote(urlsplit(repo_url).path)).resolve()
+            Path('/etc/pacman.conf').write_text(
+                '[options]\nArchitecture = x86_64\nSigLevel = Optional\n'
+                'LocalFileSigLevel = Optional\nParallelDownloads = 1\n\n'
+                '[orinos]\nSigLevel = Optional\n'
+                f'Server = file://{repo_path}\n')
         stage('mounting')
         installation.mount_ordered_layout()
 
@@ -701,13 +961,19 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
         # file:///orinos-repo/x86_64) so the installed system keeps
         # resolving it after reboot. HTTP(S) URLs need no copy.
         if repo_url.startswith('file://'):
-            src = Path(repo_url[len('file://'):])
+            src = Path(unquote(urlsplit(repo_url).path))
             if src.is_dir():
                 dest = installation.target / src.relative_to('/')
                 shutil.copytree(src, dest, dirs_exist_ok=True)
 
         stage('base-system')
-        installation.minimal_installation(hostname=plan['hostname'])
+        locale_config = LocaleConfiguration(
+            kb_layout=CONSOLE_KEYMAPS[plan['keyboard']],
+            sys_lang=plan['locale'],
+            sys_enc=(plan['locale'].split('.', 1)[1].split('@')[0]
+                     if '.' in plan['locale'] else 'UTF-8'))
+        installation.minimal_installation(hostname=plan['hostname'],
+                                          locale_config=locale_config)
 
         # minimal_installation() leaves the target with the stock
         # pacman.conf; without this call [orinos] only exists on the live
@@ -807,16 +1073,9 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
                 'Session=plasma\n'
                 'Relogin=true\n')
 
-        # GRUB names its menu entry from GRUB_DISTRIBUTOR (not os-release);
-        # set it before add_bootloader so grub-mkconfig writes "OrinOs".
-        grub_default = target / 'etc/default/grub'
-        if grub_default.is_file():
-            text = grub_default.read_text()
-            text, n = re.subn(r'(?m)^GRUB_DISTRIBUTOR=.*$',
-                              'GRUB_DISTRIBUTOR="OrinOs"', text)
-            if n == 0:
-                text += '\nGRUB_DISTRIBUTOR="OrinOs"\n'
-            grub_default.write_text(text)
+        # Apply identity and dual-boot discovery before add_bootloader builds
+        # grub.cfg. os-prober is installed above as part of BASE_PACKAGES.
+        configure_grub_identity(target, dual_boot=not plan['wipe'])
 
         stage('bootloader')
         boot_choice = plan.get('bootloader', 'grub')
@@ -903,6 +1162,10 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
         if plan.get('target_repo_url'):
             configure_update_repo(target, plan['target_repo_url'])
         elif repo_url.startswith('file://'):
+            if (plan.get('install_mode') == 'offline'
+                    and original_pacman_config is not None):
+                (target / 'etc/pacman.conf').write_text(
+                    target_pacman_config(original_pacman_config, repo_url))
             print('WARNING: OrinOs packages use the ISO repository snapshot. '
                   'Configure an HTTPS [orinos] repository for future updates.')
         verify_install(plan, mountpoint, firmware)
@@ -921,8 +1184,12 @@ def verify_install(plan: dict, mountpoint: Path, firmware: str) -> None:
         if proc.returncode != 0:
             problems.append(f'{label}: {proc.stderr.strip() or "failed"}')
 
-    check('kernel image', ['test', '-e', str(mountpoint / 'boot/vmlinuz-linux')])
-    check('initramfs', ['test', '-e', str(mountpoint / 'boot/initramfs-linux.img')])
+    def check_file(label: str, path: Path):
+        if not path.is_file() or path.stat().st_size == 0:
+            problems.append(f'{label} is missing or empty')
+
+    check_file('kernel image', mountpoint / 'boot/vmlinuz-linux')
+    check_file('initramfs', mountpoint / 'boot/initramfs-linux.img')
     check('root filesystem', ['test', '-d', str(mountpoint / 'etc')])
     check('user account', ['test', '-d',
                            str(mountpoint / f'home/{plan["user"]}')])
@@ -937,29 +1204,28 @@ def verify_install(plan: dict, mountpoint: Path, firmware: str) -> None:
 
     boot_choice = plan.get('bootloader', 'grub')
     if boot_choice == 'grub':
-        check('GRUB configuration', ['test', '-s',
-              str(mountpoint / 'boot/grub/grub.cfg')])
+        check_file('GRUB configuration', mountpoint / 'boot/grub/grub.cfg')
         if firmware == 'uefi':
             check('GRUB EFI modules',
                   ['test', '-e', str(mountpoint / 'boot/grub/x86_64-efi')])
             # grub-install uses --bootloader-id=GRUB. Its module directory
             # alone is not a bootable EFI executable on the ESP.
             loader = mountpoint / 'boot/EFI/GRUB/grubx64.efi'
-            if not loader.is_file() or loader.stat().st_size == 0:
-                problems.append('GRUB EFI executable is missing or empty')
+            check_file('GRUB EFI executable', loader)
         else:
             check('GRUB BIOS image',
                   ['test', '-e', str(mountpoint / 'boot/grub/i386-pc')])
     elif boot_choice == 'systemd-boot':
-        check('systemd-boot loader',
-              ['test', '-e', str(mountpoint /
-                                  'boot/EFI/systemd/systemd-bootx64.efi')])
-        if not list((mountpoint / 'boot/loader/entries').glob('*.conf')) \
-                and not list((mountpoint / 'boot/EFI/Linux').glob('*.efi')):
+        check_file('systemd-boot loader', mountpoint /
+                   'boot/EFI/systemd/systemd-bootx64.efi')
+        candidates = (list((mountpoint / 'boot/loader/entries').glob('*.conf')) +
+                      list((mountpoint / 'boot/EFI/Linux').glob('*.efi')))
+        if not any(p.is_file() and p.stat().st_size for p in candidates):
             problems.append('systemd-boot has no boot entries or UKI')
     elif boot_choice == 'refind':
-        if not list((mountpoint / 'boot/EFI').glob('**/refind_x64.efi')):
-            problems.append('rEFInd EFI loader is missing')
+        if not any(p.is_file() and p.stat().st_size
+                   for p in (mountpoint / 'boot/EFI').glob('**/refind_x64.efi')):
+            problems.append('rEFInd EFI loader is missing or empty')
 
     if plan.get('encryption'):
         # The encrypt hook does `add_binary cryptsetup`; if cryptsetup was

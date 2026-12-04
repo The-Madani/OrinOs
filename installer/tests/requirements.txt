@@ -1,0 +1,2 @@
+# Isolated test environment; the installed Arch package still depends on pyside6.
+PySide6-Essentials==6.12.1

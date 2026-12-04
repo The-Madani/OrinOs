@@ -9,8 +9,11 @@ import importlib.util
 import os
 import re
 import sys
+import threading
+import time
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
@@ -21,6 +24,23 @@ spec.loader.exec_module(oi)
 
 from PySide6.QtWidgets import (QApplication, QLabel, QPushButton,  # noqa: E402
                                QRadioButton, QCheckBox)
+from PySide6.QtTest import QTest
+
+# Install fixtures before constructing any wizard: rebuilding a language page
+# also probes connectivity and refreshes the disk list.
+oi.network_online = lambda: False
+oi.read_disks = lambda: [('/dev/test-a', 'Test A', 32768),
+                        ('/dev/test-b', 'Test B', 32768)]
+
+
+def fake_partitions(device):
+    slot = f'{device} free [0]'
+    oi.free_starts.clear()
+    oi.free_starts[slot] = 1
+    return [oi.PartitionRow(slot, 32766, 'freespace', '', '', 1)]
+
+
+oi.read_partitions = fake_partitions
 
 app = QApplication([])
 failures = []
@@ -31,6 +51,13 @@ def check(label, condition, detail=''):
           + (f'   {detail}' if detail and not condition else ''))
     if not condition:
         failures.append(label)
+
+
+def wait_for_probe(wizard):
+    deadline = time.monotonic() + 3
+    while wizard._network_pending and time.monotonic() < deadline:
+        QTest.qWait(10)
+    check('network worker returns its result to Qt', not wizard._network_pending)
 
 
 def page_texts(page):
@@ -125,6 +152,7 @@ check('bootloader default is GRUB', after['boot'] == 'grub', str(after['boot']))
 oi.network_online = lambda: False
 wizard3 = oi.Wizard()
 wizard3._probe_network()
+wait_for_probe(wizard3)
 check('no internet blocks the install',
       not wizard3._next_welcome.isEnabled(),
       'Next must be disabled when the probe fails')
@@ -138,12 +166,29 @@ check('the internet check is reported as failed',
 oi.network_online = lambda: True
 wizard4 = oi.Wizard()
 wizard4._probe_network()
+wait_for_probe(wizard4)
 check('with internet the install is allowed',
       wizard4._next_welcome.isEnabled(),
       'Next must be enabled when the probe succeeds')
 check('with internet the check passes',
       wizard4.req_table.item(1, 1).text() == wizard4.t['req_ok'],
       'the requirements table must show the internet check passing')
+
+with patch.object(oi, 'offline_repository_present', return_value=True), \
+        patch.object(oi, 'network_online', return_value=False):
+    wizard5 = oi.Wizard()
+    wizard5._probe_network()
+    wait_for_probe(wizard5)
+    plan = wizard5.build_plan()
+    check('local offline repository enables the welcome page without internet',
+          wizard5._next_welcome.isEnabled()
+          and wizard5.req_table.item(1, 1).text() == wizard5.t['req_ok'])
+    check('offline selection is serialized into the plan',
+          plan['install_mode'] == 'offline'
+          and plan['repo_url'] == f'file://{oi.OFFLINE_REPO_DIR}')
+
+check('repository fallback is not tied to a libvirt host address',
+      '192.168.122.1' not in Path(oi.__file__).read_text())
 
 # Both desktop variants stay selectable: there is no offline mode to
 # constrain them any more.
@@ -153,6 +198,48 @@ check('the full desktop is selectable',
 check('the full desktop is the default',
       wizard4.rb_desktop_full.isChecked(),
       'full desktop should be preselected as the recommended option')
+
+# A blocked HTTPS/DNS call must not stop Qt timers or spawn duplicate probes.
+entered, release = threading.Event(), threading.Event()
+def slow_network():
+    entered.set()
+    release.wait(timeout=3)
+    return True
+
+with patch.object(oi, 'network_online', side_effect=slow_network) as probe:
+    slow = oi.Wizard()
+    started = time.monotonic()
+    slow._probe_network()
+    returned_quickly = time.monotonic() - started < 0.5
+    try:
+        check('slow network runs outside the UI thread',
+              returned_quickly and entered.wait(timeout=1))
+        check('pending network check blocks Next and retry with an explanation',
+              not slow._next_welcome.isEnabled()
+              and not slow.network_retry.isEnabled()
+              and slow.net_label.text() == slow.t['net_checking'])
+        ticked = []
+        oi.QTimer.singleShot(0, lambda: ticked.append(True))
+        app.processEvents()
+        check('Qt remains responsive while network is blocked', bool(ticked))
+        slow._probe_network()
+        slow.pick_language('fa')
+        app.processEvents()
+        check('retry and language rebuild share one pending check',
+              probe.call_count == 1 and slow._network_pending
+              and slow.net_label.text() == slow.t['net_checking'])
+    finally:
+        release.set()
+    wait_for_probe(slow)
+    check('result updates rebuilt Persian controls and enables retry',
+          slow._next_welcome.isEnabled() and slow.network_retry.isEnabled()
+          and slow.net_label.text() == slow.t['net_ok'])
+
+with patch.object(oi, 'network_online', side_effect=RuntimeError('probe failed')):
+    slow._probe_network()
+    wait_for_probe(slow)
+    check('unexpected probe failure permits retry and stays offline',
+          not slow.net_online and slow.network_retry.isEnabled())
 
 # --- the plan must not carry a display string ------------------------------
 wizard2._confirm = lambda msg: True
@@ -176,17 +263,7 @@ check('plan bootloader is a bare id',
       plan['bootloader'] in ('grub', 'systemd-boot', 'refind', 'none'),
       repr(plan['bootloader']))
 
-from unittest.mock import patch
-
 # Synthetic disks only: exercise the plans without launching the backend.
-oi.read_disks = lambda: [('/dev/test-a', 'Test A', 32768),
-                        ('/dev/test-b', 'Test B', 32768)]
-def fake_partitions(device):
-    slot = f'{device} free [0]'
-    oi.free_starts.clear()
-    oi.free_starts[slot] = 1
-    return [oi.PartitionRow(slot, 32766, 'freespace', '', '', 1)]
-oi.read_partitions = fake_partitions
 w = oi.Wizard()
 w.rb_enc_luks.setChecked(True)
 w.enc_pass.setText('secret123')
@@ -212,6 +289,10 @@ w.selected_device = None
 check('verify without a disk returns false', not w.verify_layout())
 w.refresh_disk_page()
 w.rb_manual.setChecked(True)
+check('manual mode proposes a complete layout in available space',
+      len(w.created_partitions) == 2 and w.verify_layout())
+# Preserve the low-level creation regression independently of the new proposal.
+w.created_partitions.clear()
 w.partition_table.setCurrentCell(0, 0)
 
 class PartitionDialog:
@@ -239,7 +320,8 @@ w.undo_partition()
 check('last new partition can be removed', len(w.created_partitions) == 1)
 w.device_combo.setCurrentIndex(1)
 check('changing disk clears pending partitions',
-      not w.created_partitions and not w.manual_assignments)
+      all(p['free_slot'].startswith('/dev/test-b ') for p in w.created_partitions)
+      and not w.manual_assignments)
 w.manual_assignments = {'/dev/test-b1': '/'}
 w.manual_assignments.clear()
 w._sync_assignment_column(clear=True)
@@ -284,11 +366,25 @@ for name in ('Name, Surname', 'Name:Surname', 'Name=Surname'):
 w.fullname_edit.setText('علی رضایی')
 w.validate_user()
 check('GUI accepts Persian full name', w.stack.currentIndex() == 6)
+for field, confirmation in ((w.password_edit, w.password2_edit),
+                            (w.rootpass_edit, w.rootpass2_edit)):
+    field.setText('test\x00password')
+    confirmation.setText('test\x00password')
+    w.validate_user()
+    check('GUI rejects NUL in account passwords',
+          w.user_status.text() == w.t['password_invalid'])
+    field.setText('abcdef')
+    confirmation.setText('abcdef')
+w.fullname_edit.setText('<b>Example</b> & name')
+w.build_summary()
+check('review treats user input as text',
+      '&lt;b&gt;Example&lt;/b&gt; &amp; name' in w.summary_label.text())
 w.fullname_edit.clear()
 with patch.object(oi, 'read_partitions', return_value=[
         oi.PartitionRow('/dev/test-b1', 512, 'vfat', '', '', 1),
         oi.PartitionRow('/dev/test-b2', 10000, 'ext4', '', '', 513)]):
     w.rb_manual.setChecked(True)
+    w.created_partitions.clear()
     w.manual_assignments = {'/dev/test-b1': '/boot', '/dev/test-b2': '/'}
     w.rb_enc_luks.setChecked(True)
     w.enc_pass.setText('secret123')
@@ -297,6 +393,11 @@ with patch.object(oi, 'read_partitions', return_value=[
     check('existing root encryption is rejected in the disk page',
           w.disk_status.text() == w.t['encrypt_existing'])
 w.rb_auto.setChecked(True)
+w.enc_pass.setText('test\x00password')
+w.enc_pass2.setText('test\x00password')
+w.validate_disk()
+check('GUI rejects NUL in encryption passwords',
+      w.disk_status.text() == w.t['password_invalid'])
 w.rb_enc_none.setChecked(True)
 
 check('Brazilian and Canadian layouts use XKB identifiers',
@@ -305,8 +406,11 @@ check('Brazilian and Canadian layouts use XKB identifiers',
       not {'brai', 'canda'} & {code for code, _ in oi.KEYBOARD_LAYOUTS})
 with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
     os.environ.pop('ORINOS_UPDATE_REPO_URL', None)
+    w.net_online = True
     setting = Path(tmp) / 'update-repo-url'
-    with patch.object(oi, 'UPDATE_REPO_CONFIG', setting):
+    with patch.object(oi, 'UPDATE_REPO_CONFIG', setting), \
+            patch.object(oi, 'repo_url_setting',
+                         return_value='https://repo.example.test/orinos'):
         check('no hosted repository is enabled by default',
               'target_repo_url' not in w.build_plan())
         w.build_summary()
@@ -322,6 +426,7 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
         os.environ['ORINOS_UPDATE_REPO_URL'] = 'https://override.test/repo'
         check('explicit direct-launch override takes precedence',
               w.build_plan()['target_repo_url'] == 'https://override.test/repo')
+w.net_online = False
 with patch.object(w, '_save_log'):
     w._on_finished(1)
     check('failed install displays failure on final page',
@@ -355,6 +460,9 @@ with tempfile.TemporaryDirectory() as tmp:
         w.start_install()
         path = w._plan_file
         check('plan is private before writing secrets', modes == [0o600])
+        w.start_install()
+        check('repeated Install preserves the running plan and starts once',
+              modes == [0o600] and w._plan_file == path)
         with patch.object(w, '_save_log'):
             w._on_finished(1)
         check('plan removed after failure', not os.path.exists(path))

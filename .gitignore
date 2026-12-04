@@ -3,11 +3,15 @@ work/
 out/
 *.iso
 __pycache__/
+# VM test scratch (disks, firmware, logs, screenshots)
+vm/
+/.venv/
 *.qcow2
 *.pkg.tar.zst
 packages/*/pkg/
 packages/*/src/
 packages/os/
+packages/offline/
 .mcp.json
 
 # Personal environment files (not part of the project)

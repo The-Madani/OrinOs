@@ -10,21 +10,31 @@ set -euo pipefail
 
 WALLPAPER="${ORINOS_WALLPAPER:-/usr/share/backgrounds/orinos.png}"
 SCHEME="${ORINOS_SCHEME:-OrinOsDark}"
+DATA_DIR="${ORINOS_DATA_DIR:-/usr/share}"
+STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/orinos"
+MARKER="${STATE_DIR}/desktop-v1"
 
 log() { printf 'orinos-desktop: %s\n' "$*" >&2; }
 
+if [[ -f "${MARKER}" && "${1:-}" != --reset ]]; then
+    log "defaults already applied; keeping your personal settings"
+    exit 0
+fi
 if [[ ! -f "${WALLPAPER}" ]]; then
     log "ERROR: wallpaper not found at ${WALLPAPER}"
     exit 1
 fi
-if [[ ! -f "/usr/share/color-schemes/${SCHEME}.colors" ]]; then
-    log "ERROR: colour scheme /usr/share/color-schemes/${SCHEME}.colors missing"
+if [[ ! -f "${DATA_DIR}/color-schemes/${SCHEME}.colors" ]]; then
+    log "ERROR: colour scheme ${DATA_DIR}/color-schemes/${SCHEME}.colors missing"
     exit 1
 fi
 
 # kdeglobals carries the colour scheme, icon theme and widget style.
+plasma-apply-lookandfeel --apply org.orinos.desktop
 plasma-apply-colorscheme "${SCHEME}"
-kwriteconfig6 --file kdeglobals --group Icons --key Theme breeze
+kwriteconfig6 --file kdeglobals --group Icons --key Theme breeze-dark
+kwriteconfig6 --file kdeglobals --group General --key TerminalApplication kitty
+kwriteconfig6 --file kdeglobals --group General --key TerminalService kitty.desktop
 log "colour scheme set to ${SCHEME}"
 
 if ! command -v plasma-apply-wallpaperimage >/dev/null 2>&1; then
@@ -55,4 +65,6 @@ else
     exit 1
 fi
 
-log "done"
+mkdir -p "${STATE_DIR}"
+touch "${MARKER}"
+log "defaults applied once; run orinos-apply-desktop --reset to reapply"

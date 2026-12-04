@@ -1,0 +1,12 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Id": "org.orinos.desktop",
+        "Name": "OrinOs",
+        "Name[fa]": "اورین‌اُس",
+        "Description": "OrinOs colours and familiar Breeze components",
+        "Description[fa]": "رنگ‌های هماهنگ OrinOs با اجزای آشنای Breeze",
+        "License": "GPL-3.0-or-later",
+        "Version": "1.0"
+    }
+}

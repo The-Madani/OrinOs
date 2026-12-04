@@ -37,10 +37,11 @@ for pkg in orinos-*/; do
         [[ -n "$source" ]] || continue
         cp "$pkg/$source" "$STAGING/$name/"
     done < <(cd "$pkg" && bash -c 'source PKGBUILD; printf "%s\n" "${source[@]}"' |
-             grep -vE '^(install.py|orinos_installer.py)$')
+             grep -vE '^(install.py|orinos_installer.py|offline_repo.py)$')
     if [[ "$name" == orinos-installer ]]; then
         cp ../installer/install.py "$STAGING/$name/"
         cp ../installer/gui/orinos_installer.py "$STAGING/$name/"
+        cp ../installer/offline_repo.py "$STAGING/$name/"
     fi
     (cd "$STAGING/$name" && makepkg -f --noconfirm -d)
     cp "$STAGING/$name/"*.pkg.tar.zst "$STAGING/repo/"

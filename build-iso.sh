@@ -76,6 +76,18 @@ cp "${REPO_ROOT}/packages/os/x86_64/"*.pkg.tar.zst "${EMBED_DIR}/x86_64/"
 cp "${REPO_ROOT}/packages/os/x86_64/orinos.db.tar.gz" "${EMBED_DIR}/x86_64/"
 ln -s orinos.db.tar.gz "${EMBED_DIR}/x86_64/orinos.db"
 
+# The independently built Arch dependency closure is optional until all local
+# archives are present. When available, ship it for the installer's offline
+# preflight and package resolver; never fetch or refresh it during ISO builds.
+OFFLINE_REPO="${REPO_ROOT}/packages/offline/x86_64"
+if [[ -f "${OFFLINE_REPO}/manifest.json" && -f "${OFFLINE_REPO}/orinos-offline.db" ]]; then
+    mkdir -p "${PROFILE}/airootfs/opt/orinos-offline/x86_64"
+    cp -a "${OFFLINE_REPO}/." \
+        "${PROFILE}/airootfs/opt/orinos-offline/x86_64/"
+else
+    echo "==> No complete local offline package repository; ISO will require online packages"
+fi
+
 # The [orinos] Server line in the profile pacman.conf points at
 # /orinos-repo — a path that exists inside the live system but NOT on the
 # build host. Build-time pacstrap runs on the host, so rewrite the URL to

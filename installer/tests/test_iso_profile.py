@@ -90,12 +90,6 @@ with tempfile.TemporaryDirectory() as tmp:
               has_plasma == (mode == 'desktop'),
               'the terminal profile must not pull in the desktop')
 
-        # The repository database has to exist for the rewrite above to point
-        # at something; a missing one fails the sync with "Could not open file".
-        db = REPO / 'packages' / 'os' / 'x86_64' / 'orinos.db.tar.gz'
-        check(f'{mode}: the [orinos] database is built', db.is_file(),
-              f'{db} is missing; run packages/build-repo.sh')
-
         print(f'      ({mode}: {len(merged)} packages)')
 
 # Every step the assembly depends on must be present. Three separate build
@@ -118,29 +112,91 @@ for step, needle, why in [
     check(f'build-iso.sh {step}', needle in build_iso,
           f'missing: {why} would be dropped')
 
+# The live session starts before Plasma has a shell to talk to. A bootstrap
+# that waits for plasmashell is what puts the OrinOs wallpaper on the medium;
+# without the file_permissions entry mkarchiso drops the exec bit and systemd
+# fails with 203/EXEC.
+live_bootstrap = (REPO / 'profiles/desktop/airootfs/usr/local/bin/'
+                  'orinos-live-desktop')
+check('the live desktop bootstrap exists', live_bootstrap.is_file())
+check('the live desktop bootstrap is executable',
+      os.access(live_bootstrap, os.X_OK))
+live_unit = (REPO / 'profiles/desktop/airootfs/usr/lib/systemd/user/'
+             'orinos-live-desktop.service').read_text()
+check('the live desktop unit runs the waiting bootstrap',
+      'ExecStart=/usr/local/bin/orinos-live-desktop' in live_unit)
+profiledef = (REPO / 'profiles/desktop/profiledef.sh').read_text()
+check('the live desktop bootstrap keeps its exec bit in the image',
+      '["/usr/local/bin/orinos-live-desktop"]="0:0:755"' in profiledef)
+
 with tempfile.TemporaryDirectory() as tmp:
     checkout = Path(tmp)
     shutil.copy2(REPO / 'build-iso.sh', checkout)
     shutil.copytree(REPO / 'profiles', checkout / 'profiles', symlinks=True)
-    shutil.copytree(REPO / 'packages/os', checkout / 'packages/os',
-                    symlinks=True)
     (checkout / 'installer').mkdir()
-    (checkout / 'packages/orinos-installer').mkdir()
+    (checkout / 'packages/orinos-installer').mkdir(parents=True)
+
+    # Synthetic artifacts only: mkarchiso is stubbed below. Test assembly
+    # without a prebuilt repository, downloading packages or invoking sudo.
+    repository = checkout / 'packages/os/x86_64'
+    repository.mkdir(parents=True)
+    database = b'synthetic OrinOs database for assembly checks'
+    package = b'synthetic OrinOs package for assembly checks'
+    package_name = 'orinos-fixture-1-1-any.pkg.tar.zst'
+    (repository / 'orinos.db.tar.gz').write_bytes(database)
+    (repository / package_name).write_bytes(package)
+
+    offline = checkout / 'packages/offline/x86_64'
+    offline.mkdir(parents=True)
+    (offline / 'manifest.json').write_text('{"format": 1}\n')
+    (offline / 'orinos-offline.db').write_bytes(b'synthetic offline database')
+    (offline / 'orinos.db').symlink_to('orinos-offline.db')
+    offline_package = 'base-fixture-1-any.pkg.tar.zst'
+    (offline / offline_package).write_bytes(b'synthetic offline archive')
+
     bindir = checkout / 'bin'
     bindir.mkdir()
     (bindir / 'sudo').write_text('#!/bin/sh\nexec "$@"\n')
-    (bindir / 'mkarchiso').write_text('#!/bin/sh\nexit 0\n')
+    (bindir / 'mkarchiso').write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$@" > "$ORINOS_TEST_MKARCHISO_ARGS"\n')
     for executable in bindir.iterdir():
         executable.chmod(0o755)
     env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}')
     for mode in MODES:
+        args_file = checkout / f'{mode}.mkarchiso-args'
+        env['ORINOS_TEST_MKARCHISO_ARGS'] = str(args_file)
         result = subprocess.run(['bash', str(checkout / 'build-iso.sh'), mode],
                                 env=env, capture_output=True, text=True)
         check(f'{mode}: actual profile assembly succeeds',
               result.returncode == 0, result.stderr)
-        embedded = checkout / f'work/{mode}-profile/airootfs/opt/orinos-repo/x86_64'
+        assembled = checkout / f'work/{mode}-profile'
+        embedded = assembled / 'airootfs/opt/orinos-repo/x86_64'
         check(f'{mode}: embedded database resolves by pacman name',
-              (embedded / 'orinos.db').is_file())
+              (embedded / 'orinos.db').is_file() and
+              (embedded / 'orinos.db').read_bytes() == database)
+        check(f'{mode}: package artifacts are embedded unchanged',
+              (embedded / package_name).is_file() and
+              (embedded / package_name).read_bytes() == package)
+        embedded_offline = assembled / 'airootfs/opt/orinos-offline/x86_64'
+        check(f'{mode}: offline repository is embedded only from local artifacts',
+              (embedded_offline / 'manifest.json').is_file()
+              and (embedded_offline / 'orinos-offline.db').read_bytes()
+              == b'synthetic offline database'
+              and (embedded_offline / offline_package).read_bytes()
+              == b'synthetic offline archive')
+        expected = sorted(set(
+            (REPO / 'profiles/common/packages.x86_64').read_text().split() +
+            (REPO / f'profiles/{mode}/packages.x86_64').read_text().split()))
+        check(f'{mode}: assembled package list contains both profile layers',
+              sorted((assembled / 'packages.x86_64').read_text().split()) ==
+              expected)
+        check(f'{mode}: assembled pacman config uses the build-host repository',
+              f'Server = file://{repository}' in
+              (assembled / 'pacman.conf').read_text())
+        check(f'{mode}: mkarchiso receives the assembled profile and output paths',
+              args_file.is_file() and args_file.read_text().splitlines() == [
+                  '-v', '-w', str(checkout / f'work/mkarchiso-{mode}'),
+                  '-o', str(checkout / 'out'), str(assembled)])
 
 print()
 if failures:

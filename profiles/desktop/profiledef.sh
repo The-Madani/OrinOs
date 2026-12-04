@@ -20,4 +20,5 @@ file_permissions=(
   # must be listed here or systemd can't spawn them (status=203/EXEC).
   ["/usr/local/bin/refresh-orinos-repo"]="0:0:755"
   ["/usr/local/bin/orinos-trust-desktop"]="0:0:755"
+  ["/usr/local/bin/orinos-live-desktop"]="0:0:755"
 )

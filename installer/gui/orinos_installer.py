@@ -14,6 +14,7 @@ touched unless explicitly assigned a mountpoint.
 """
 
 import json
+from html import escape
 import os
 import re
 import subprocess
@@ -26,6 +27,29 @@ import urllib.request
 from pathlib import Path
 
 UPDATE_REPO_CONFIG = Path('/etc/orinos/update-repo-url')
+REPO_URL_CONFIG = Path('/etc/orinos/repo-url')
+OFFLINE_REPO_DIR = Path('/orinos-offline/x86_64')
+
+
+def repo_url_setting():
+    """Read an optional repository URL without assuming a particular host."""
+    override = os.environ.get('ORINOS_REPO_URL', '').strip()
+    if override:
+        return override
+    try:
+        return REPO_URL_CONFIG.read_text().strip()
+    except OSError:
+        return ''
+
+
+def offline_repository_present():
+    """Fast UI hint only; the backend verifies the manifest and all archives."""
+    try:
+        return all((OFFLINE_REPO_DIR / name).is_file()
+                   and (OFFLINE_REPO_DIR / name).stat().st_size > 0
+                   for name in ('manifest.json', 'orinos-offline.db', 'orinos.db'))
+    except OSError:
+        return False
 
 
 def update_repo_url():
@@ -97,12 +121,20 @@ THEME = f"""
 QWidget {{
     background: {BRAND_BG};
     color: {BRAND_TEXT};
+    font-family: "Noto Sans";
     font-size: 14px;
 }}
+QWidget#wizardSidebar {{ background: #151d25; }}
+QWidget#wizardSidebar QLabel {{ background: transparent; }}
+QLabel#railBrand {{ font-size: 23px; font-weight: 700; }}
+QLabel#railStep {{ color: #9fb0c0; padding: 9px 4px; }}
+QLabel#railStep[current="true"] {{ color: {BRAND_TEAL}; font-weight: 700; }}
+QLabel#diskExplanation {{ color: #e4bb78; padding: 8px 0; }}
+QLabel#secondary {{ color: #9fb0c0; }}
 QLabel#pageTitle {{
     font-size: 26px;
     font-weight: 700;
-    color: {BRAND_TEAL};
+    color: {BRAND_TEXT};
     padding-bottom: 4px;
 }}
 QLabel#pageSubtitle {{
@@ -124,6 +156,10 @@ QPushButton {{
 QPushButton:hover {{
     border-color: {BRAND_TEAL};
     color: {BRAND_TEAL};
+}}
+QPushButton:focus, QRadioButton:focus, QCheckBox:focus {{
+    outline: none;
+    border: 1px solid {BRAND_TEAL};
 }}
 QPushButton:disabled {{
     color: #5a6b7a;
@@ -213,6 +249,8 @@ QToolTip {{
 LANGUAGES = {
     'en': {
         'app_title': 'OrinOs Installer',
+        'navigation_steps': ('Welcome', 'Location', 'Keyboard', 'Destination',
+                             'Account', 'Review', 'Installation', 'Finish'),
         'choose_lang': 'Choose your language',
         'fa': 'فارسی',
         'en': 'English',
@@ -226,16 +264,20 @@ LANGUAGES = {
         'welcome_text': (
             'This installer will set up OrinOs on your computer.\n\n'
             'OrinOs is an independent Arch-based distribution. Packages are '
-            'downloaded during installation, so keep the machine connected '
-            'to the internet.'
+            'installed from a verified local repository when one is available; '
+            'otherwise an internet connection is needed.'
         ),
         'net_ok': 'Internet connection detected.',
+        'net_checking': 'Checking internet connection…',
+        'net_offline_ready': 'No internet connection. A local package repository '
+                             'is available and will be verified before disk changes.',
+        'repo_missing': 'No OrinOs package repository is configured. Set '
+                        'ORINOS_REPO_URL or /etc/orinos/repo-url before installing.',
         'net_missing': 'No internet connection detected. An internet '
                        'connection is required to download packages.',
         'net_missing_blocked': 'No internet connection detected. '
-                               'Installation needs to download packages, so '
-                               'it cannot start until this machine is '
-                               'online.',
+                               'No local offline package repository was found, '
+                               'so installation cannot start.',
         'location_title': 'Location',
         'timezone': 'Time zone',
         'clock_format': 'Clock format',
@@ -244,6 +286,20 @@ LANGUAGES = {
         'keyboard_title': 'Keyboard',
         'keyboard_layout': 'Keyboard layout',
         'disk_title': 'Installation destination',
+        'disk_intro': 'Choose a disk, then choose how to use it. Nothing is changed on this page.',
+        'erase_explanation': 'The selected disk will be erased. OrinOs creates the partitions for you; all existing files on this disk will be lost.',
+        'manual_explanation': 'Use free space or choose existing partitions below. Unselected partitions are left alone. Existing root files will be changed by installation.',
+        'advanced_options': 'More options: encryption, swap and boot',
+        'use_for': 'Use for',
+        'leave_unchanged': 'Leave unchanged',
+        'boot_role': 'OrinOs boot',
+        'root_role': 'OrinOs system',
+        'mount_help': 'Boot files (/boot) · System files (/)',
+        'use_free_space': 'Install in this space',
+        'space_size': 'Space to use',
+        'auto_boot': 'Create the boot partition automatically (512 MiB)',
+        'space_needed': 'OrinOs needs at least {} of free space. Free space inside another partition cannot be used until you resize it separately.',
+        'suggested_layout': 'Ready: 512 MiB for boot and {} for OrinOs. Other partitions are unchanged.',
         'disk_help': (
             '<b>Erase disk</b> — every partition on the selected disk is '
             'destroyed and OrinOs is installed fresh.<br><br>'
@@ -264,8 +320,8 @@ LANGUAGES = {
         'remove_assignment': 'Clear mountpoint',
         'verify': 'Verify layout',
         'verify_ok': 'Layout is valid — you can continue.',
-        'verify_esp': 'Select a FAT32 EFI partition of at least 512 MiB for /boot.',
-        'verify_root': 'Select one Linux partition (ext4/btrfs/xfs/f2fs) for /.',
+        'verify_esp': 'Choose a boot partition of at least 512 MiB, formatted as FAT32 (EFI, /boot).',
+        'verify_root': 'Choose a Linux partition for OrinOs (ext4, btrfs, xfs or f2fs, /).',
         'verify_unique': 'Each partition may only be used for one mountpoint.',
         'verify_overlap': 'Created partitions must fit in the chosen free space.',
         'swap_manual': 'Use a swapfile or no swap with manual partitioning.',
@@ -274,7 +330,7 @@ LANGUAGES = {
         'hostname_invalid': 'Computer name must contain only letters, digits and hyphens (1–63 characters).',
         'encrypt_existing': 'Encryption requires a new root partition. Use a new partition in free space or disable encryption.',
         'encrypt_swap': 'Encrypted installations require a swapfile or no swap.',
-        'fullname_invalid': 'Full name cannot contain commas, colons, equals signs or line breaks.',
+        'fullname_invalid': 'Full name cannot contain commas, colons, equals signs, NUL characters or line breaks.',
         'plan_write_failed': 'Could not save the installation plan. Check free space and temporary-directory permissions, then try again. Installation has not started.',
         'repo_snapshot': 'OrinOs packages will use the ISO snapshot; automatic OrinOs package updates require a configured HTTPS repository.',
         'verify_encrypt_missing': 'Encryption is enabled but no password was set.',
@@ -299,6 +355,7 @@ LANGUAGES = {
         'autologin': 'Log in automatically without asking for the password',
         'user_warn': 'All fields are required and passwords must match.',
         'password_mismatch': 'The two passwords do not match.',
+        'password_invalid': 'Passwords cannot contain NUL characters or line breaks.',
         'password_weak': 'Password is too short (minimum 6 characters).',
         'username_invalid': 'Usernames must start with a letter and may only '
                             'contain lowercase letters, digits, - and _.',
@@ -312,7 +369,7 @@ LANGUAGES = {
         'req_ok': 'OK',
         'req_fail': 'Failed',
         'req_root': 'Administrative privileges',
-        'req_internet': 'Internet connection',
+        'req_internet': 'Internet or local package repository',
         'req_disk': 'Target disk',
         'req_memory': 'Memory',
         'req_failed': 'Some checks failed. You can still continue, but '
@@ -398,6 +455,8 @@ LANGUAGES = {
     },
     'fa': {
         'app_title': 'نصاب OrinOs',
+        'navigation_steps': ('شروع', 'منطقه و زمان', 'صفحه‌کلید', 'مقصد نصب',
+                             'حساب کاربری', 'بازبینی', 'نصب سیستم', 'پایان'),
         'choose_lang': 'زبان خود را انتخاب کنید',
         'fa': 'فارسی',
         'en': 'انگلیسی',
@@ -409,16 +468,20 @@ LANGUAGES = {
                         'اگر نمی‌خواهید چیزی را تغییر دهید، فقط «بعدی» را بزنید.',
         'welcome_text': (
             'این نصاب، OrinOs را روی رایانه شما نصب می‌کند.\n\n'
-            'OrinOs یک توزیع مستقل بر پایه آرچ است. بسته‌ها هنگام نصب '
-            'دانلود می‌شوند؛ پس رایانه باید به اینترنت متصل باشد.'
+            'OrinOs یک توزیع مستقل بر پایهٔ آرچ است. اگر مخزن محلیِ تأییدشده '
+            'در دسترس باشد، بسته‌ها از همان نصب می‌شوند؛ در غیر این صورت '
+            'اتصال اینترنت لازم است.'
         ),
         'net_ok': 'اتصال اینترنت شناسایی شد.',
+        'net_checking': 'در حال بررسی اتصال اینترنت…',
+        'net_offline_ready': 'اینترنت وصل نیست؛ مخزن بستهٔ محلی پیدا شد و پیش از '
+                             'هر تغییری روی دیسک بررسی می‌شود.',
+        'repo_missing': 'مخزن بستهٔ OrinOs تنظیم نشده است. پیش از نصب، '
+                        'ORINOS_REPO_URL یا /etc/orinos/repo-url را تعیین کنید.',
         'net_missing': 'اتصال اینترنت شناسایی نشد. برای دانلود بسته‌ها '
                        'اتصال اینترنت لازم است.',
-        'net_missing_blocked': 'اتصال اینترنت شناسایی نشد. نصب برای '
-                               'دانلود بسته‌ها به اینترنت نیاز دارد، '
-                               'بنابراین تا وصل نشدن اینترنت نمی‌توان '
-                               'شروع شود.',
+        'net_missing_blocked': 'اینترنت وصل نیست و مخزن بستهٔ آفلاین هم پیدا نشد؛ '
+                               'نصب نمی‌تواند شروع شود.',
         'location_title': 'موقعیت مکانی',
         'timezone': 'منطقه زمانی',
         'clock_format': 'قالب ساعت',
@@ -427,6 +490,20 @@ LANGUAGES = {
         'keyboard_title': 'صفحه‌کلید',
         'keyboard_layout': 'چیدمان صفحه‌کلید',
         'disk_title': 'مقصد نصب',
+        'disk_intro': 'دیسک و روش نصب را انتخاب کنید. در این صفحه چیزی روی دیسک تغییر نمی‌کند.',
+        'erase_explanation': 'همهٔ فایل‌های دیسک انتخابی پاک می‌شوند. ساخت پارتیشن‌های لازم را OrinOs انجام می‌دهد؛ نیازی به تنظیم دستی نیست.',
+        'manual_explanation': 'از فضای خالی استفاده کنید یا کاربرد هر پارتیشن را انتخاب کنید. پارتیشن‌های انتخاب‌نشده تغییر نمی‌کنند؛ فایل‌های ریشهٔ انتخابی هنگام نصب تغییر می‌کنند.',
+        'advanced_options': 'تنظیمات بیشتر: رمزگذاری، سوآپ و بوت',
+        'use_for': 'استفاده برای',
+        'leave_unchanged': 'بدون تغییر (دست نزن)',
+        'boot_role': 'بوت OrinOs',
+        'root_role': 'سیستم OrinOs',
+        'mount_help': 'فایل‌های بوت (/boot) · فایل‌های سیستم (/)',
+        'use_free_space': 'نصب OrinOs در این فضا',
+        'space_size': 'فضای مورد استفاده',
+        'auto_boot': 'ساخت پارتیشن بوت به‌صورت خودکار (۵۱۲ مگابایت)',
+        'space_needed': 'برای OrinOs دست‌کم {} فضای خالی نیاز است. فضای آزاد داخل پارتیشن دیگر فقط پس از کوچک‌کردن جداگانهٔ آن قابل استفاده است.',
+        'suggested_layout': 'چیدمان آماده است: ۵۱۲ مگابایت برای بوت و {} برای OrinOs. پارتیشن‌های دیگر تغییر نمی‌کنند.',
         'disk_help': (
             '<b>پاک کردن دیسک</b> — همه پارتیشن‌های دیسک انتخابی پاک و '
             'OrinOs از نو نصب می‌شود.<br><br>'
@@ -447,8 +524,8 @@ LANGUAGES = {
         'remove_assignment': 'حذف نقطه اتصال',
         'verify': 'بررسی چیدمان',
         'verify_ok': 'چیدمان معتبر است — می‌توانید ادامه دهید.',
-        'verify_esp': 'برای /boot یک پارتیشن FAT32 حداقل ۵۱۲ مگابایتی (EFI) انتخاب کنید.',
-        'verify_root': 'برای / یک پارتیشن لینوکسی (ext4/btrfs/xfs/f2fs) انتخاب کنید.',
+        'verify_esp': 'این پارتیشن بوت باید دست‌کم ۵۱۲ مگابایت و از نوع FAT32 باشد (EFI، /boot).',
+        'verify_root': 'یک پارتیشن لینوکسی برای سیستم OrinOs انتخاب کنید (ext4، btrfs، xfs یا f2fs، /).',
         'verify_unique': 'هر پارتیشن فقط برای یک نقطه اتصال قابل استفاده است.',
         'verify_overlap': 'پارتیشن‌های جدید باید در فضای خالی انتخاب‌شده جا شوند.',
         'swap_manual': 'در پارتیشن‌بندی دستی، فایل سوآپ یا بدون سوآپ را انتخاب کنید.',
@@ -457,7 +534,7 @@ LANGUAGES = {
         'hostname_invalid': 'نام رایانه باید ۱ تا ۶۳ حرف انگلیسی، رقم یا خط تیره باشد و با حرف یا رقم شروع و تمام شود.',
         'encrypt_existing': 'رمزنگاری به پارتیشن ریشه جدید نیاز دارد؛ در فضای خالی پارتیشن بسازید یا رمزنگاری را غیرفعال کنید.',
         'encrypt_swap': 'برای نصب رمزنگاری‌شده، فایل سوآپ یا بدون سوآپ را انتخاب کنید.',
-        'fullname_invalid': 'نام کامل نباید ویرگول انگلیسی، دونقطه، علامت مساوی یا خط جدید داشته باشد.',
+        'fullname_invalid': 'نام کامل نباید ویرگول انگلیسی، دونقطه، علامت مساوی، نویسهٔ صفر یا خط جدید داشته باشد.',
         'plan_write_failed': 'ذخیره برنامه نصب ممکن نشد. فضای خالی و مجوز پوشه موقت را بررسی کنید و دوباره تلاش کنید. نصب شروع نشده است.',
         'repo_snapshot': 'بسته‌های اختصاصی OrinOs از نسخه داخل ISO استفاده می‌کنند؛ به‌روزرسانی خودکار آن‌ها به مخزن HTTPS تنظیم‌شده نیاز دارد.',
         'verify_encrypt_missing': 'رمزنگاری فعال است اما رمز عبور تعیین نشده.',
@@ -482,6 +559,7 @@ LANGUAGES = {
         'autologin': 'ورود خودکار بدون درخواست رمز عبور',
         'user_warn': 'همه فیلدها لازم‌اند و رمزها باید یکسان باشند.',
         'password_mismatch': 'دو رمز عبور یکسان نیستند.',
+        'password_invalid': 'رمز عبور نباید نویسهٔ صفر یا خط جدید داشته باشد.',
         'password_weak': 'رمز عبور خیلی کوتاه است (حداقل ۶ کاراکتر).',
         'username_invalid': 'نام کاربری باید با حرف شروع شود و فقط شامل '
                             'حروف کوچک انگلیسی، ارقام، - و _ باشد.',
@@ -495,7 +573,7 @@ LANGUAGES = {
         'req_ok': 'مناسب',
         'req_fail': 'نامناسب',
         'req_root': 'دسترسی مدیریتی',
-        'req_internet': 'اتصال اینترنت',
+        'req_internet': 'اینترنت یا مخزن بستهٔ محلی',
         'req_disk': 'دیسک مقصد',
         'req_memory': 'حافظه',
         'req_failed': 'بعضی بررسی‌ها ناموفق بودند. می‌توانید ادامه دهید، '
@@ -736,16 +814,31 @@ def existing_usernames():
     return names
 
 
+NETWORK_CHECK_URLS = [
+    'https://geo.mirror.pkgbuild.com/core/os/x86_64/core.db',
+    'https://mirrors.edge.kernel.org/archlinux/core/os/x86_64/core.db',
+    'https://archlinux.org/',
+    'https://mirror.rackspace.com/archlinux/core/os/x86_64/core.db',
+]
+
+
 def network_online():
-    """Check HTTPS access to an actual Arch repository endpoint."""
-    try:
-        request = urllib.request.Request(
-            'https://geo.mirror.pkgbuild.com/core/os/x86_64/core.db',
-            method='HEAD')
-        with urllib.request.urlopen(request, timeout=4) as response:
-            return response.status == 200
-    except (OSError, ValueError):
-        return False
+    """Check HTTPS access to any Arch endpoint.
+
+    The calls are sequential and each is bounded, so the worst case is
+    len(NETWORK_CHECK_URLS) * timeout. The first endpoint is the primary
+    Arch mirror; the others keep a single blocked or broken mirror from
+    looking like "no internet at all".
+    """
+    for url in NETWORK_CHECK_URLS:
+        try:
+            request = urllib.request.Request(url, method='HEAD')
+            with urllib.request.urlopen(request, timeout=3) as response:
+                if response.status == 200:
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def password_score(pw):
@@ -790,6 +883,26 @@ STAGES = [
 ]
 STAGE_WEIGHTS = dict(STAGES)
 STAGE_TOTAL = sum(weight for _, weight in STAGES)
+MIN_INSTALL_MIB = 20 * 1024
+
+
+class NetworkWorker(QObject):
+    """Keep slow DNS and HTTPS probes off the Qt event loop."""
+
+    finished = Signal(bool)
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            online = network_online()
+        except Exception:
+            online = False
+        try:
+            self.finished.emit(online)
+        except RuntimeError:
+            pass  # The wizard may have been destroyed while HTTPS was pending.
 
 
 class InstallWorker(QObject):
@@ -910,10 +1023,11 @@ class DiskMap(QWidget):
             # Label only when the block is wide enough to read it.
             if w > 54:
                 painter.setPen(QColor('#0b1016'))
-                label = row.fstype if row.fstype != 'freespace' else 'free'
+                label = row.fstype if row.fstype != 'freespace' else getattr(self, 'free_label', 'Free space')
                 painter.drawText(int(x) + 4, height - 9, label)
                 painter.setPen(QColor('#cfd8e3'))
-                painter.drawText(int(x) + 4, 14, row.name.rsplit('/', 1)[-1])
+                if not row.is_free:
+                    painter.drawText(int(x) + 4, 14, row.name.rsplit('/', 1)[-1])
             x += w
         painter.end()
 
@@ -928,8 +1042,11 @@ class DiskMap(QWidget):
                 table = self.parent().parent().findChild(
                     QTableWidget) if self.parent() else None
                 if table is not None:
-                    table.setCurrentCell(idx, 0)
-                    table.scrollToItem(table.item(idx, 0))
+                    index = next((i for i in range(table.rowCount())
+                                  if table.item(i, 0).data(Qt.UserRole) == row.name), None)
+                    if index is not None:
+                        table.setCurrentCell(index, 0)
+                        table.scrollToItem(table.item(index, 0))
                 return
             x += w
 
@@ -944,6 +1061,7 @@ class Wizard(QWidget):
         self.selected_device = None
         self.manual_assignments = {}   # partition name -> mountpoint
         self.created_partitions = []   # dicts for new partitions
+        self._manual_initialized_device = None
         self.bootloader_target = None
         self.install_ok = False
         self.timezone = 'UTC'
@@ -955,6 +1073,13 @@ class Wizard(QWidget):
         self.swap_size_mib = 0
         self.autologin = False
         self.net_online = False
+        self._network_pending = False
+        self._network_checked = False
+        self._network_worker = NetworkWorker(self)
+        self._network_worker.finished.connect(self._on_network_finished)
+        self._network_timer = QTimer(self)
+        self._network_timer.setSingleShot(True)
+        self._network_timer.timeout.connect(self._probe_network)
         self.full_name = ''
         self.root_password = ''
         self.worker = None
@@ -969,12 +1094,37 @@ class Wizard(QWidget):
         # Back-button visibility depends on which page is on screen, so it
         # has to follow every page change, not just explicit Back clicks.
         self.stack.currentChanged.connect(
-            lambda _idx: self._sync_back_buttons())
+            lambda _idx: (self._sync_back_buttons(), self._sync_navigation()))
         # The stack holds every wizard page; without a top-level layout the
         # window renders empty (the stack is never attached to the widget).
-        window_layout = QVBoxLayout(self)
+        window_layout = QHBoxLayout(self)
         window_layout.setContentsMargins(0, 0, 0, 0)
+        window_layout.setSpacing(0)
+        self.sidebar = QWidget()
+        self.sidebar.setObjectName('wizardSidebar')
+        self.sidebar.setFixedWidth(184)
+        rail = QVBoxLayout(self.sidebar)
+        rail.setContentsMargins(20, 30, 16, 24)
+        logo = QLabel()
+        if os.path.isfile(BRANDING_LOGO):
+            logo.setPixmap(QPixmap(BRANDING_LOGO).scaled(
+                48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        rail.addWidget(logo)
+        brand = QLabel('OrinOs')
+        brand.setObjectName('railBrand')
+        rail.addWidget(brand)
+        rail.addSpacing(24)
+        self.rail_steps = []
+        for _ in range(8):
+            label = QLabel()
+            label.setWordWrap(True)
+            label.setObjectName('railStep')
+            rail.addWidget(label)
+            self.rail_steps.append(label)
+        rail.addStretch()
+        window_layout.addWidget(self.sidebar)
         window_layout.addWidget(self.stack)
+        self._sync_navigation()
         self.setWindowTitle(self.t['app_title'])
         if BRANDING_LOGO:
             self.setWindowIcon(QIcon(BRANDING_LOGO))
@@ -983,6 +1133,17 @@ class Wizard(QWidget):
         self.setMinimumSize(900, 640)
 
     # ---------- shared chrome ----------
+    def _sync_navigation(self):
+        if not hasattr(self, 'rail_steps'):
+            return
+        current = self.stack.currentIndex()
+        self.sidebar.setVisible(current != 0)
+        for index, (label, text) in enumerate(zip(self.rail_steps, self.t['navigation_steps']), 1):
+            label.setText(f'{index}  {text}')
+            label.setProperty('current', index == current)
+            label.style().unpolish(label)
+            label.style().polish(label)
+
     def _rebuild(self):
         """Rebuild every page so its widgets pick up the current language.
 
@@ -1015,6 +1176,8 @@ class Wizard(QWidget):
             'selected_device': self.selected_device,
             'manual_assignments': dict(self.manual_assignments),
             'created_partitions': list(self.created_partitions),
+            'manual_initialized_device': self._manual_initialized_device,
+            'advanced_open': self.advanced_toggle.isChecked(),
             'timezone': self.tz_combo.currentText(),
             'clock_24h': self.rb_clock_24.isChecked(),
             'keyboard': self.kb_combo.currentData(),
@@ -1104,6 +1267,9 @@ class Wizard(QWidget):
         self.refresh_disk_page()
         self.manual_assignments = st['manual_assignments']
         self.created_partitions = st['created_partitions']
+        self._manual_initialized_device = st['manual_initialized_device']
+        self.advanced_toggle.setChecked(st['advanced_open'])
+        self.refresh_disk_page()
         self._probe_network()
         self._sync_assignment_column()
         self.stack.setCurrentIndex(0 if was_lang else max(1, index))
@@ -1324,33 +1490,58 @@ class Wizard(QWidget):
         self.net_label = QLabel('')
         self.net_label.setWordWrap(True)
         layout.addWidget(self.net_label)
-        retry = QPushButton(self.t['retry_network'])
-        retry.clicked.connect(self._probe_network)
-        layout.addWidget(retry)
+        self.network_retry = QPushButton(self.t['retry_network'])
+        self.network_retry.clicked.connect(self._probe_network)
+        layout.addWidget(self.network_retry)
 
         self._nav_row('welcome', self.show_location)
-        QTimer.singleShot(150, self._probe_network)
+        self._render_network_state()
+        self._network_timer.start(150)
 
     def _req_row(self, index, name, ok):
         item = QTableWidgetItem(name)
-        val = QTableWidgetItem(self.t['req_ok'] if ok else self.t['req_fail'])
-        val.setForeground(Qt.GlobalColor.green if ok else Qt.GlobalColor.red)
+        val = QTableWidgetItem(self.t['net_checking'] if ok is None else
+                               self.t['req_ok'] if ok else self.t['req_fail'])
+        val.setForeground(Qt.GlobalColor.gray if ok is None else
+                          Qt.GlobalColor.green if ok else Qt.GlobalColor.red)
         self.req_table.setItem(index, 0, item)
         self.req_table.setItem(index, 1, val)
 
     def _probe_network(self):
-        ok = network_online()
+        self._network_timer.stop()
+        if self._network_pending:
+            self._render_network_state()
+            return
+        self._network_pending = True
+        self.net_online = False
+        self._render_network_state()
+        try:
+            self._network_worker.start()
+        except Exception:
+            self._on_network_finished(False)
+
+    def _on_network_finished(self, ok):
+        self._network_pending = False
+        self._network_checked = True
         self.net_online = ok
+        self._render_network_state()
+
+    def _render_network_state(self):
+        pending = self._network_pending or not self._network_checked
+        ok = self.net_online and not pending
+        offline_ready = offline_repository_present()
+        can_continue = ok or (not pending and offline_ready)
+        message = (self.t['net_checking'] if pending else
+                   self.t['net_ok'] if ok else
+                   self.t['net_offline_ready'] if offline_ready else
+                   self.t['net_missing_blocked'])
         self.net_label.setText(
-            self.t['net_ok'] if ok else self.t['net_missing_blocked'])
+            message)
         self.net_label.setStyleSheet(
-            f'color: {BRAND_TEAL};' if ok else 'color: #e0a33e;')
-        # Packages are downloaded during the install, so without a network
-        # there is nothing to install. Block the Next button rather than letting
-        # the user walk into a failure on the disk page.
-        self._next_welcome.setEnabled(ok)
-        self._next_welcome.setToolTip(
-            '' if ok else self.t['net_missing_blocked'])
+            f'color: {BRAND_TEAL};' if can_continue else 'color: #e0a33e;')
+        self._next_welcome.setEnabled(can_continue)
+        self._next_welcome.setToolTip('' if can_continue else message)
+        self.network_retry.setEnabled(not self._network_pending)
 
         mem_mib = 0
         try:
@@ -1363,7 +1554,8 @@ class Wizard(QWidget):
             pass
         disks = read_disks()
         self._req_row(0, self.t['req_root'], os.geteuid() == 0)
-        self._req_row(1, self.t['req_internet'], ok)
+        self._req_row(1, self.t['req_internet'],
+                      None if pending else (ok or offline_ready))
         self._req_row(2, self.t['req_disk'], bool(disks))
         self._req_row(3, f"{self.t['req_memory']} ({mem_mib} MiB)",
                       mem_mib >= 1024)
@@ -1416,11 +1608,8 @@ class Wizard(QWidget):
 
     # ---------- page 4: disk ----------
     def _build_disk(self):
-        layout = self._page('disk', self.t['disk_title'], scroll=True)
-        help_text = QLabel(self.t['disk_help'])
-        help_text.setWordWrap(True)
-        layout.addWidget(help_text)
-        layout.addSpacing(6)
+        layout = self._page('disk', self.t['disk_title'],
+                            subtitle=self.t['disk_intro'], scroll=True)
 
         self.disk_mode_group = QButtonGroup(self)
         self.rb_auto = QRadioButton(self.t['auto_erase'])
@@ -1435,44 +1624,48 @@ class Wizard(QWidget):
         device_row = QHBoxLayout()
         device_row.addWidget(QLabel(self.t['device'] + ':'))
         self.device_combo = QComboBox()
+        self.device_combo.setLayoutDirection(Qt.LeftToRight)
         for path, model, mib in read_disks():
             self.device_combo.addItem(f'{path} — {model} ({size_str(mib)})', path)
         device_row.addWidget(self.device_combo, stretch=1)
         layout.addLayout(device_row)
+        self.disk_explanation = QLabel()
+        self.disk_explanation.setObjectName('diskExplanation')
+        self.disk_explanation.setWordWrap(True)
+        layout.addWidget(self.disk_explanation)
+        self.disk_status = QLabel('')
+        self.disk_status.setWordWrap(True)
+        layout.addWidget(self.disk_status)
+
+        self.manual_panel = QWidget()
+        manual_layout = QVBoxLayout(self.manual_panel)
+        manual_layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.manual_panel)
 
         # Visual map of the disk: one coloured block per partition/gap.
         self.disk_map = DiskMap(self)
-        self.disk_map.setFixedHeight(46)
+        self.disk_map.setFixedHeight(34)
         self.disk_map.setVisible(False)
-        layout.addWidget(self.disk_map)
+        manual_layout.addWidget(self.disk_map)
 
         # manual partition table
         self.partition_table = QTableWidget(0, 5)
         self.partition_table.setHorizontalHeaderLabels(
             [self.t['device'], self.t['size'], self.t['fstype'],
-             self.t['mountpoint'], self.t['label']])
-        self.partition_table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.Stretch)
+             self.t['use_for'], self.t['label']])
+        header = self.partition_table.horizontalHeader()
+        for column in (0, 1, 2):
+            header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.partition_table.setColumnHidden(4, True)
+        self.partition_table.verticalHeader().hide()
+        self.partition_table.verticalHeader().setDefaultSectionSize(82)
         self.partition_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.partition_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.partition_table.setMinimumHeight(180)
-        layout.addWidget(self.partition_table, stretch=1)
+        self.partition_table.setMinimumHeight(210)
+        manual_layout.addWidget(self.partition_table)
 
         manual_row = QHBoxLayout()
-        for label, slot in (
-            ('/boot', lambda: self.assign_mountpoint('/boot')),
-            ('/', lambda: self.assign_mountpoint('/')),
-            (None, self.clear_assignment),
-            (None, self.create_partition),
-        ):
-            if label:
-                b = QPushButton(label)
-            elif slot == self.clear_assignment:
-                b = QPushButton(self.t['remove_assignment'])
-            else:
-                b = QPushButton(self.t['create_partition'])
-            b.clicked.connect(slot)
-            manual_row.addWidget(b)
         manual_row.addStretch()
         undo = QPushButton(self.t['undo_partition'])
         undo.clicked.connect(self.undo_partition)
@@ -1481,11 +1674,17 @@ class Wizard(QWidget):
         self.verify_btn.setObjectName('primary')
         self.verify_btn.clicked.connect(self.verify_layout)
         manual_row.addWidget(self.verify_btn)
-        layout.addLayout(manual_row)
+        manual_layout.addLayout(manual_row)
 
-        self.disk_status = QLabel('')
-        self.disk_status.setWordWrap(True)
-        layout.addWidget(self.disk_status)
+        self.advanced_toggle = QPushButton(self.t['advanced_options'])
+        self.advanced_toggle.setCheckable(True)
+        layout.addWidget(self.advanced_toggle)
+        self.advanced_panel = QWidget()
+        advanced = QVBoxLayout(self.advanced_panel)
+        advanced.setContentsMargins(0, 10, 0, 0)
+        layout.addWidget(self.advanced_panel)
+        self.advanced_panel.hide()
+        self.advanced_toggle.toggled.connect(self.advanced_panel.setVisible)
 
         # encryption
         self.encrypt_group = QButtonGroup(self)
@@ -1515,7 +1714,7 @@ class Wizard(QWidget):
         self.enc_fields.setVisible(False)
         self.rb_enc_luks.toggled.connect(self.enc_fields.setVisible)
         enc_lay.addWidget(self.enc_fields)
-        layout.addWidget(enc_box)
+        advanced.addWidget(enc_box)
 
         # swap
         swap_row = QHBoxLayout()
@@ -1536,7 +1735,7 @@ class Wizard(QWidget):
         swap_row.addWidget(QLabel(self.t['swap_size']))
         swap_row.addWidget(self.swap_spin)
         swap_row.addStretch()
-        layout.addLayout(swap_row)
+        advanced.addLayout(swap_row)
 
         # Root filesystem type and volume label (erase mode).
         opts_row = QHBoxLayout()
@@ -1552,7 +1751,7 @@ class Wizard(QWidget):
         self.label_edit.setMaximumWidth(190)
         opts_row.addWidget(self.label_edit)
         opts_row.addStretch()
-        layout.addLayout(opts_row)
+        advanced.addLayout(opts_row)
 
         boot_row = QHBoxLayout()
         boot_row.addWidget(QLabel(self.t['bootloader']))
@@ -1562,7 +1761,8 @@ class Wizard(QWidget):
         self.bootloader_combo.addItem('rEFInd', 'refind')
         self.bootloader_combo.addItem(self.t['bootloader_none'], 'none')
         boot_row.addWidget(self.bootloader_combo, stretch=1)
-        layout.addLayout(boot_row)
+        advanced.addLayout(boot_row)
+        layout.addStretch()
 
         self.rb_auto.toggled.connect(self.refresh_disk_page)
         self.rb_manual.toggled.connect(self.refresh_disk_page)
@@ -1582,20 +1782,31 @@ class Wizard(QWidget):
         if cur != self.selected_device:
             self.manual_assignments.clear()
             self.created_partitions.clear()
+            self._manual_initialized_device = None
         self.selected_device = cur or None
         is_manual = self.disk_mode == 'manual'
+        self.manual_panel.setVisible(is_manual)
         self.partition_table.setVisible(is_manual)
         self.disk_map.setVisible(is_manual)
-        for b in (self.rb_enc_none, self.rb_enc_luks, self.enc_fields,
-                  self.rb_swap_none, self.rb_swap_file, self.rb_swap_part,
-                  self.swap_spin, self.verify_btn):
-            b.setVisible(True)
+        self.disk_explanation.setText(self.t[
+            'manual_explanation' if is_manual else 'erase_explanation'])
+        self.rb_swap_part.setEnabled(not is_manual)
+        if is_manual and self.rb_swap_part.isChecked():
+            self.rb_swap_file.setChecked(True)
+        self.enc_fields.setVisible(self.rb_enc_luks.isChecked())
         if is_manual and self.selected_device:
             rows = read_partitions(self.selected_device)
+            if self._manual_initialized_device != self.selected_device:
+                self._manual_initialized_device = self.selected_device
+                if not self.created_partitions and not self.manual_assignments:
+                    self._suggest_layout(rows)
+            self.partition_table.clearContents()
             self.partition_table.setRowCount(len(rows))
-            for i, row in enumerate(rows):
+            # Surface the safe action first; retain physical order in the map.
+            table_rows = sorted(rows, key=lambda row: not row.is_free)
+            for i, row in enumerate(table_rows):
                 values = (
-                    row.name, size_str(row.size_mib), row.fstype,
+                    row.name, size_str(row.size_mib), '-' if row.is_free else row.fstype,
                     row.mountpoint or '', row.label or '',
                 )
                 for j, value in enumerate(values):
@@ -1604,17 +1815,106 @@ class Wizard(QWidget):
                         item.setForeground(Qt.GlobalColor.gray)
                     item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
                     self.partition_table.setItem(i, j, item)
+                self.partition_table.item(i, 0).setData(Qt.UserRole, row.name)
+                name = self.t['free_space'] if row.is_free else f'\u2066{row.name}\u2069'
+                self.partition_table.item(i, 0).setText(name + (f'\n{row.label}' if row.label else ''))
+                if row.is_free:
+                    button = QPushButton(self.t['use_free_space'])
+                    button.clicked.connect(lambda _=False, name=row.name:
+                                           self.install_in_space(name))
+                    self.partition_table.setCellWidget(i, 3, button)
+                else:
+                    holder = QWidget()
+                    column = QVBoxLayout(holder)
+                    column.setContentsMargins(6, 4, 6, 4)
+                    combo = QComboBox()
+                    combo.setAccessibleName(f'{self.t["use_for"]}: {row.name}')
+                    for key, value in (('leave_unchanged', None), ('boot_role', '/boot'),
+                                       ('root_role', '/')):
+                        combo.addItem(self.t[key], value)
+                    combo.setCurrentIndex(max(0, combo.findData(
+                        self.manual_assignments.get(row.name))))
+                    combo.currentIndexChanged.connect(
+                        lambda _index, name=row.name, control=combo:
+                        self.set_partition_role(name, control.currentData()))
+                    column.addWidget(combo)
+                    hint = QLabel(self.t['mount_help'])
+                    hint.setObjectName('secondary')
+                    hint.setWordWrap(True)
+                    column.addWidget(hint)
+                    self.partition_table.setCellWidget(i, 3, holder)
+            self.disk_map.free_label = self.t['free_space']
             self.disk_map.set_rows(rows)
             self._sync_assignment_column()
+            self.partition_table.doItemsLayout()
         else:
             self.partition_table.setRowCount(0)
             self.disk_map.set_rows([])
+            self.disk_status.clear()
+
+    def _suggest_layout(self, rows):
+        gaps = [row for row in rows if row.is_free and row.size_mib >= MIN_INSTALL_MIB + 512]
+        if not gaps:
+            self.disk_status.setText(self.t['space_needed'].format(
+                size_str(MIN_INSTALL_MIB + 512)))
+            return
+        gap = max(gaps, key=lambda row: row.size_mib)
+        self._use_free_space(gap, gap.size_mib, 'ext4', True)
+
+    def _use_free_space(self, gap, size, filesystem, auto_boot):
+        boot_size = 512 if auto_boot else 0
+        if size <= boot_size or size > gap.size_mib:
+            self.disk_status.setText(self.t['verify_overlap'])
+            return False
+        # Only the pending JSON plan changes; no filesystem command runs here.
+        keep = [part for part in self.created_partitions
+                if part['free_slot'] != gap.name and part['mountpoint'] != '/'
+                and not (auto_boot and part['mountpoint'] == '/boot')]
+        self.manual_assignments = {
+            name: mp for name, mp in self.manual_assignments.items()
+            if mp != '/' and not (auto_boot and mp == '/boot')}
+        if auto_boot:
+            keep.append(dict(free_slot=gap.name, size_mib=512,
+                             fstype='fat32', mountpoint='/boot'))
+        keep.append(dict(free_slot=gap.name, size_mib=size - boot_size,
+                         fstype=filesystem, mountpoint='/'))
+        self.created_partitions = keep
+        self.disk_status.setText(self.t['suggested_layout'].format(
+            size_str(size - boot_size)) if auto_boot else self.t['verify_ok'])
+        return True
+
+    def install_in_space(self, name):
+        gap = next((row for row in read_partitions(self.selected_device)
+                    if row.name == name and row.is_free), None)
+        if gap is None:
+            self.disk_status.setText(self.t['verify_overlap'])
+            return
+        has_boot = ('/boot' in self.manual_assignments.values() or any(
+            p['mountpoint'] == '/boot' and p['free_slot'] != name
+            for p in self.created_partitions))
+        dialog = InstallInSpaceDialog(self, gap, self.t, auto_boot=not has_boot)
+        if dialog.exec() == QDialog.Accepted:
+            size, filesystem, auto_boot = dialog.result
+            if self._use_free_space(gap, size, filesystem, auto_boot):
+                self.refresh_disk_page()
+
+    def set_partition_role(self, name, mountpoint):
+        self.manual_assignments.pop(name, None)
+        if mountpoint:
+            self.manual_assignments = {other: mp for other, mp in
+                                       self.manual_assignments.items() if mp != mountpoint}
+            self.created_partitions = [part for part in self.created_partitions
+                                       if part['mountpoint'] != mountpoint]
+            self.manual_assignments[name] = mountpoint
+        self.refresh_disk_page()
+        self.verify_layout()
 
     def _selected_row(self):
         idx = self.partition_table.currentRow()
         if idx < 0:
             return None
-        return self.partition_table.item(idx, 0).text()
+        item = self.partition_table.item(idx, 0)
+        return item.data(Qt.UserRole) or item.text()
 
     def assign_mountpoint(self, mountpoint):
         name = self._selected_row()
@@ -1635,7 +1935,8 @@ class Wizard(QWidget):
 
     def _sync_assignment_column(self, clear=False):
         for i in range(self.partition_table.rowCount()):
-            name = self.partition_table.item(i, 0).text()
+            item = self.partition_table.item(i, 0)
+            name = item.data(Qt.UserRole) or item.text()
             self.partition_table.item(i, 3).setText(
                 self.manual_assignments.get(name, ''))
 
@@ -1732,6 +2033,9 @@ class Wizard(QWidget):
                 return
         # encryption password sanity
         if self.rb_enc_luks.isChecked():
+            if any(c in self.enc_pass.text() for c in '\x00\r\n'):
+                self.disk_status.setText(self.t['password_invalid'])
+                return
             if self.rb_swap_part.isChecked():
                 self.disk_status.setText(self.t['encrypt_swap'])
                 return
@@ -1767,7 +2071,7 @@ class Wizard(QWidget):
     def _confirm(self, message):
         box = QMessageBox(self)
         box.setWindowTitle(self.t['warning'] if hasattr(self, 't') else '')
-        box.setTextFormat(Qt.RichText)
+        box.setTextFormat(Qt.PlainText)
         box.setText(message)
         yes = box.addButton(self.t['install'], QMessageBox.AcceptRole)
         box.addButton(self.t['cancel'], QMessageBox.RejectRole)
@@ -1851,8 +2155,12 @@ class Wizard(QWidget):
     def validate_user(self):
         user = self.username_edit.text().strip()
         pw = self.password_edit.text()
-        if any(c in self.fullname_edit.text() for c in ':\n\r,='):
+        if any(c in self.fullname_edit.text() for c in ':\x00\n\r,='):
             self.user_status.setText(self.t['fullname_invalid'])
+            return
+        if any(c in value for value in (pw, self.rootpass_edit.text())
+               for c in '\x00\r\n'):
+            self.user_status.setText(self.t['password_invalid'])
             return
         if not (user and pw and self.hostname_edit.text().strip()):
             self.user_status.setText(self.t['user_warn'])
@@ -1911,7 +2219,7 @@ class Wizard(QWidget):
     def build_summary(self):
         def line(label, value):
             return (f'<p style="margin:4px 0"><b style="color:{BRAND_TEAL}">'
-                    f'{label}:</b> {value}</p>')
+                    f'{escape(str(label))}:</b> {escape(str(value))}</p>')
         parts = [
             line(self.t['summary_lang'],
                  'English' if self.lang == 'en' else 'فارسی'),
@@ -2066,17 +2374,23 @@ class Wizard(QWidget):
             plan['root_password'] = self.root_password
         if self.encrypt:
             plan['encryption'] = {'password': self.encrypt_password}
-        repo_url = os.environ.get('ORINOS_REPO_URL') \
-            or ('file:///orinos-repo/x86_64'
-                if os.path.isdir('/orinos-repo/x86_64')
-                else 'http://192.168.122.1:8000/os/x86_64')
+        offline = not self.net_online
+        plan['install_mode'] = 'offline' if offline else 'online'
+        repo_url = (f'file://{OFFLINE_REPO_DIR}' if offline else
+                    repo_url_setting() or
+                    ('file:///orinos-repo/x86_64'
+                     if Path('/orinos-repo/x86_64').is_dir() else ''))
+        if not repo_url:
+            raise ValueError(self.t['repo_missing'])
         plan['repo_url'] = repo_url
-        update_repo = update_repo_url()
+        update_repo = '' if offline else update_repo_url()
         if update_repo:
             plan['target_repo_url'] = update_repo
         return plan
 
     def start_install(self):
+        if self.install_running:
+            return
         try:
             plan = self.build_plan()
         except (ValueError, StopIteration) as exc:
@@ -2284,6 +2598,57 @@ class Wizard(QWidget):
         # opt-in signal; the dialog guards against accidental clicks).
         if self._confirm(self.t['reboot'] + '?'):
             subprocess.Popen(['reboot'], start_new_session=True)
+
+
+class InstallInSpaceDialog(QDialog):
+    """One decision for free space, rather than teaching mountpoint syntax."""
+
+    def __init__(self, parent, free_row, t, *, auto_boot=True):
+        super().__init__(parent)
+        self.t, self.result = t, None
+        self.setWindowTitle(t['use_free_space'])
+        self.setMinimumWidth(460)
+        form = QFormLayout(self)
+        self.size_spin = QSpinBox()
+        self.size_spin.setRange(1, max(1, free_row.size_mib))
+        self.size_spin.setValue(free_row.size_mib)
+        self.size_spin.setSuffix(' MiB')
+        form.addRow(t['space_size'], self.size_spin)
+        self.fs_combo = QComboBox()
+        for filesystem in ('ext4', 'btrfs', 'xfs', 'f2fs'):
+            self.fs_combo.addItem(filesystem, filesystem)
+        form.addRow(t['fstype'], self.fs_combo)
+        self.auto_boot = QCheckBox(t['auto_boot'])
+        self.auto_boot.setChecked(auto_boot)
+        form.addRow(self.auto_boot)
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
+        form.addRow(self.status_label)
+        row = QHBoxLayout()
+        cancel = QPushButton(t['cancel'])
+        cancel.clicked.connect(self.reject)
+        self.accept_button = QPushButton(t['use_free_space'])
+        self.accept_button.setObjectName('primary')
+        self.accept_button.clicked.connect(self.accept_dialog)
+        row.addWidget(cancel)
+        row.addWidget(self.accept_button)
+        form.addRow(row)
+        self.size_spin.valueChanged.connect(self.validate_size)
+        self.auto_boot.toggled.connect(self.validate_size)
+        self.validate_size()
+
+    def validate_size(self):
+        minimum = MIN_INSTALL_MIB + (512 if self.auto_boot.isChecked() else 0)
+        valid = self.size_spin.value() >= minimum
+        self.accept_button.setEnabled(valid)
+        self.status_label.setText('' if valid else self.t['space_needed'].format(size_str(minimum)))
+
+    def accept_dialog(self):
+        self.validate_size()
+        if self.accept_button.isEnabled():
+            self.result = (self.size_spin.value(), self.fs_combo.currentData(),
+                           self.auto_boot.isChecked())
+            self.accept()
 
 
 class NewPartitionDialog(QDialog):
