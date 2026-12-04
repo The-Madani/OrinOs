@@ -16,6 +16,16 @@
 <p align="center"><strong>An independent, Arch-based Linux distribution — live ISO, a graphical installer,<br>
 its own package repository, and a coherent desktop identity.</strong></p>
 
+<p align="center">
+  <img src="branding/wallpaper.png" alt="OrinOs wallpaper: a turquoise planetary emblem on a dark background" width="960">
+</p>
+
+<p align="center">
+  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="docs/TESTING.md">Testing guide</a> ·
+  <a href="installer/README.md">Installer</a>
+</p>
+
 ---
 
 ## What is OrinOs?
@@ -32,8 +42,10 @@ repositories plus the `[orinos]` repository.
 - **Live ISO** built with `archiso` from `profiles/` — desktop and terminal variants.
 - **Graphical installer** written in PySide6, with full English and Persian support,
   a simplified destination-disk flow and optional advanced options.
-- **Offline installation path** — the installer can verify and install entirely
-  from a local package repository embedded in the ISO, with no network access.
+- **Offline installation path** — the installer checks the local repository and
+  required package archives before changing the target disk. The complete 773-package
+  repository is prepared locally; the current ISO still needs rebuilding to include it,
+  followed by an offline VM check.
 - **archinstall as a library** for the battle-tested install engine, driven by OrinOs'
   own frontend.
 - **Own repository** (`[orinos]`) carrying `orinos-desktop`, `orinos-installer` and
@@ -41,18 +53,18 @@ repositories plus the `[orinos]` repository.
 - **Coherent identity** — logo, wallpaper, GRUB theme, SDDM login, kitty and fish
   prompts, Plasma theme — applied once, on first login, without touching later
   user customization.
-- **Dual-boot friendly** — os-prober integration and `GRUB_DISABLE_OS_PROBER=false`
-  when installing alongside other systems.
+- **Install alongside another OS** — UEFI installation with manual partitioning,
+  os-prober integration and `GRUB_DISABLE_OS_PROBER=false` for GRUB dual boot.
 
 ## Status
 
 | Area | State |
 | --- | --- |
 | Architecture and roadmap | ✅ Done — see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| Live ISO (profiles, build) | ✅ Builds with `archiso` |
-| Installer backend (archinstall) | ✅ Verified end-to-end in a VM (online install) |
+| Live ISO (profiles, build) | ✅ Profiles build with `archiso`; the current `out/` image predates the offline repository |
+| Installer backend (archinstall) | ✅ Online proof of concept verified in a VM; current release checks pending |
 | Graphical frontend (PySide6, EN/FA) | ✅ Implemented; full GUI install verification pending |
-| Offline installation | 🟡 Implemented; VM verification pending |
+| Offline installation | 🟡 Installer path implemented; 773-package repository prepared; ISO rebuild and offline VM verification pending |
 | Automated tests | ✅ Local regression suite green |
 | CI/CD, first public release | ⬜ Planned |
 
@@ -68,14 +80,28 @@ packages/             OrinOs package sources (PKGBUILDs) and the offline repo to
 
 ## Build & test
 
-Building the ISO requires Arch Linux with `archiso`. The proof-of-concept
-repository requires `base-devel` (`makepkg`/`repo-add`). Boot and install testing
-requires a VM (`virt-manager`/`qemu` with `edk2-ovmf`).
+Build on Arch Linux with `archiso`; the OrinOs package repository also needs
+`base-devel` (`makepkg`/`repo-add`). The local test suite does not need root or network
+access once its dependencies are available. Boot testing needs a VM
+(`virt-manager`/`qemu` with `edk2-ovmf`).
 
 ```bash
-./installer/tests/run-tests.sh   # local regression suite, no root/network needed
-./build-iso.sh                   # build the live ISO (Arch only)
+./installer/tests/run-tests.sh
+./packages/build-repo.sh
+python3 packages/build-offline-repo.py --check-only
+python3 packages/build-offline-repo.py
+./build-iso.sh desktop       # or: ./build-iso.sh terminal
 ```
+
+Run builds as a normal user; `build-iso.sh` uses `sudo` for `mkarchiso`. ISO files go
+to `out/`. The offline repository builder uses package archives already available
+locally and reports missing files instead of downloading them. Generated repositories
+and ISO files are excluded from Git; a fresh checkout needs its own local archives.
+
+`build-iso.sh` embeds the offline repository when it is complete. This prepares
+offline installation; building the ISO itself may still need Arch mirrors for live
+system packages. The existing ISO in `out/` was built before the repository was
+prepared, so it does not yet support offline installation.
 
 See [docs/TESTING.md](docs/TESTING.md) for host prerequisites, an isolated
 Python environment and the VM checks still pending, and
