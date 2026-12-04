@@ -28,7 +28,7 @@ from pathlib import Path
 
 UPDATE_REPO_CONFIG = Path('/etc/orinos/update-repo-url')
 REPO_URL_CONFIG = Path('/etc/orinos/repo-url')
-OFFLINE_REPO_DIR = Path('/orinos-offline/x86_64')
+OFFLINE_REPO_DIR = Path('/opt/orinos-offline/x86_64')
 
 
 def repo_url_setting():

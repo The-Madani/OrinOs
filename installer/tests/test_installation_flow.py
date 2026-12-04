@@ -114,11 +114,11 @@ class InstallationFlow(unittest.TestCase):
                     '[orinos]\nServer = https://old.example\n'
                     '[extra]\nInclude = /etc/pacman.d/mirrorlist\n')
         configured = backend.target_pacman_config(
-            original, 'file:///orinos-offline/x86_64')
+            original, 'file:///opt/orinos-offline/x86_64')
         self.assertIn('[core]\nInclude = /etc/pacman.d/mirrorlist', configured)
         self.assertIn('[extra]\nInclude = /etc/pacman.d/mirrorlist', configured)
         self.assertEqual(configured.count('[orinos]'), 1)
-        self.assertIn('Server = file:///orinos-offline/x86_64', configured)
+        self.assertIn('Server = file:///opt/orinos-offline/x86_64', configured)
         self.assertNotIn('old.example', configured)
 
     def test_temporary_offline_pacman_config_is_restored_even_on_error(self):
@@ -131,6 +131,43 @@ class InstallationFlow(unittest.TestCase):
                 config.write_text('[orinos]\nServer = file:///offline\n')
                 raise RuntimeError('fixture')
         self.assertEqual(config.read_text(), original)
+
+    def test_offline_archives_are_copied_to_the_mounted_target(self):
+        class StopAfterRepositoryCopy(Exception):
+            pass
+
+        repository = self.root / 'live/opt/orinos-offline/x86_64'
+        repository.mkdir(parents=True)
+        (repository / 'orinos-offline.db').write_bytes(b'synthetic database')
+        (repository / 'orinos.db').symlink_to('orinos-offline.db')
+        (repository / 'fixture.pkg.tar.zst').write_bytes(b'synthetic archive')
+        live_config = self.root / 'live-pacman.conf'
+        target = self.root / 'target'
+        plan = self.load_plan(install_mode='offline', repo_url=repository.as_uri())
+        installation = MagicMock(target=target)
+        installation.mount_ordered_layout.side_effect = target.mkdir
+        installation.minimal_installation.side_effect = StopAfterRepositoryCopy
+        factory = MagicMock()
+        factory.return_value.__enter__.return_value = installation
+        factory.return_value.__exit__.return_value = False
+
+        def local_path(value):
+            return live_config if value == '/etc/pacman.conf' else Path(value)
+
+        with patch.object(backend, 'Installer', factory), \
+                patch.object(backend, 'Path', side_effect=local_path), \
+                self.assertRaises(StopAfterRepositoryCopy):
+            backend._install(plan, object(), object(), object(),
+                             plan['repo_url'], target, 'uefi')
+
+        configured = backend.target_pacman_config('[options]\n', plan['repo_url'])
+        server = configured.split('Server = file://', 1)[1].strip()
+        installed = target / Path(server).relative_to('/')
+        self.assertEqual((installed / 'orinos.db').read_bytes(), b'synthetic database')
+        self.assertEqual((installed / 'fixture.pkg.tar.zst').read_bytes(),
+                         b'synthetic archive')
+        self.assertIn(f'Server = {repository.as_uri()}\n', live_config.read_text())
+        self.assertFalse((target / 'orinos-offline').exists())
 
     def test_cleanup_failure_cannot_report_success(self):
         state = self.main_context()

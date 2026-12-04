@@ -110,7 +110,7 @@ done.
   repository exists. No VM-specific host address is assumed. Packaged launches
   use the config file because privilege elevation clears environment variables.
   Without a configured OrinOs repository, the installer reports a clear error.
-- When there is no network but `/orinos-offline/x86_64` is present, the GUI
+- When there is no network but `/opt/orinos-offline/x86_64` is present, the GUI
   selects offline mode. The backend verifies its manifest and all package
   archives before disk writes; a locally-present directory alone does not
   prove that the repository is complete.

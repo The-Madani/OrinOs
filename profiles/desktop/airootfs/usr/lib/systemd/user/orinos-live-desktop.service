@@ -5,10 +5,11 @@ PartOf=graphical-session.target
 
 [Service]
 Type=oneshot
-# Waits for plasmashell before talking to it: the live session starts early.
+# Start with Plasma after its display environment has reached the user manager.
+# Starting at default.target captures an environment without WAYLAND_DISPLAY.
 ExecStart=/usr/local/bin/orinos-live-desktop
 RemainAfterExit=yes
 TimeoutSec=180
 
 [Install]
-WantedBy=default.target
+WantedBy=plasma-workspace.target

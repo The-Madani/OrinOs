@@ -198,6 +198,25 @@ with tempfile.TemporaryDirectory() as tmp:
                   '-v', '-w', str(checkout / f'work/mkarchiso-{mode}'),
                   '-o', str(checkout / 'out'), str(assembled)])
 
+    local_build = checkout / 'local-build'
+    local_build.mkdir()
+    (local_build / 'orinos-build.db').write_bytes(b'synthetic build database')
+    env['ORINOS_BUILD_REPO'] = str(local_build)
+    result = subprocess.run(['bash', str(checkout / 'build-iso.sh'), 'desktop'],
+                            env=env, capture_output=True, text=True)
+    check('local-only build profile assembles successfully',
+          result.returncode == 0, result.stderr)
+    config = (checkout / 'work/desktop-profile/pacman.conf').read_text()
+    check('local-only build has no network servers or mirrorlist includes',
+          'https://' not in config and 'http://' not in config
+          and 'Include =' not in config and '[core]' not in config
+          and '[extra]' not in config)
+    check('local-only build uses the supplied archives and fresh OrinOs packages',
+          f'Server = file://{local_build}' in config
+          and f'Server = file://{repository}' in config)
+    check('local-only build trusts the unsigned local build database',
+          '[orinos-build]\nSigLevel = Optional\n' in config)
+
 print()
 if failures:
     print(f'{len(failures)} FAILED: {failures}')

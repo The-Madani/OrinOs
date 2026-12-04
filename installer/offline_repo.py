@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 
-OFFLINE_REPO = Path('/orinos-offline/x86_64')
+OFFLINE_REPO = Path('/opt/orinos-offline/x86_64')
 REPO_NAME = 'orinos-offline'
 
 

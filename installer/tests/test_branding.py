@@ -89,7 +89,7 @@ live_unit = (REPO / 'profiles' / 'desktop' / 'airootfs' / 'usr' / 'lib'
              / 'systemd' / 'user' / 'orinos-live-desktop.service')
 if live_unit.exists():
     wants = (REPO / 'profiles' / 'desktop' / 'airootfs' / 'usr' / 'lib'
-             / 'systemd' / 'user' / 'default.target.wants'
+             / 'systemd' / 'user' / 'plasma-workspace.target.wants'
              / 'orinos-live-desktop.service')
     check('the live session enables the branding unit',
           wants.is_symlink() or wants.exists(),
@@ -98,6 +98,9 @@ if live_unit.exists():
     check('the branding unit runs after the shell',
           'plasma-plasmashell.service' in unit,
           'the tool needs plasmashell to be running')
+    check('the branding unit starts with the Plasma display environment',
+          'WantedBy=plasma-workspace.target' in unit,
+          'default.target starts before Plasma imports WAYLAND_DISPLAY')
 else:
     print('SKIP  no live branding unit in the desktop profile')
 

@@ -956,10 +956,10 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
         stage('mounting')
         installation.mount_ordered_layout()
 
-        # A file:// [orinos] repo only exists in the live system; copy it
-        # into the target (at the SAME path, because pacman.conf will say
-        # file:///orinos-repo/x86_64) so the installed system keeps
-        # resolving it after reboot. HTTP(S) URLs need no copy.
+        # Copy local repositories onto the mounted target disk, preserving
+        # the absolute path used by pacman.conf (including /opt/orinos-offline
+        # for offline installs). Never stage the archives in the live overlay.
+        # HTTP(S) URLs need no copy.
         if repo_url.startswith('file://'):
             src = Path(unquote(urlsplit(repo_url).path))
             if src.is_dir():

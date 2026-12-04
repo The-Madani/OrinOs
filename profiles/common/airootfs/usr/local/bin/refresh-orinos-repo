@@ -14,11 +14,7 @@ else
     echo "refresh-orinos-repo: no embedded repo found, skipping" >&2
 fi
 
-# Materialize the verified Arch package closure separately. An incomplete or
-# absent tree stays absent so the installer cannot mistake it for a usable tile.
-if [ -f /opt/orinos-offline/x86_64/manifest.json ] &&
-   [ -f /opt/orinos-offline/x86_64/orinos-offline.db ] &&
-   [ -f /opt/orinos-offline/x86_64/orinos.db ]; then
-    mkdir -p /orinos-offline/x86_64
-    cp -a /opt/orinos-offline/x86_64/. /orinos-offline/x86_64/
-fi
+# Read the offline package archives directly from /opt/orinos-offline in
+# the EROFS image. Copying them here fills archiso's default 256 MiB cowspace
+# even with ample RAM, breaking journal, Plymouth and SDDM. Only the small
+# [orinos] repository above needs to be materialized for the live session.

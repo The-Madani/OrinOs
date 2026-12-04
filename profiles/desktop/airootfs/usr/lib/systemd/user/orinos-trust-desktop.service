@@ -7,4 +7,4 @@ Type=oneshot
 ExecStart=/usr/local/bin/orinos-trust-desktop
 
 [Install]
-WantedBy=default.target
+WantedBy=plasma-workspace.target

@@ -4,6 +4,8 @@
 # Usage:
 #   ./build-iso.sh terminal   terminal-only live ISO (current behavior)
 #   ./build-iso.sh desktop    Plasma live session with "Install OrinOs"
+#   ORINOS_BUILD_REPO=/absolute/local/repo ./build-iso.sh desktop
+#       use only a prebuilt orinos-build.db and local package archives
 #
 # mkarchiso needs a single profile directory, so this script assembles
 # work/<mode>-profile by layering the mode-specific files on top of
@@ -97,6 +99,30 @@ fi
 sed -i \
     "s|^Server = file:///orinos-repo/x86_64$|Server = file://${REPO_ROOT}/packages/os/x86_64|" \
     "${PROFILE}/pacman.conf"
+
+# Optional local-only build input. Keep remote repositories out of pacstrap's
+# configuration so a missing archive fails instead of starting a download.
+# This changes only build-time resolution; the live pacman.conf stays normal.
+if [[ -n "${ORINOS_BUILD_REPO:-}" ]]; then
+    LOCAL_BUILD_REPO="$(realpath -e "${ORINOS_BUILD_REPO}")"
+    [[ -f "${LOCAL_BUILD_REPO}/orinos-build.db" ]] || {
+        echo "Missing local build database: ${LOCAL_BUILD_REPO}/orinos-build.db" >&2
+        exit 1
+    }
+    cat > "${PROFILE}/pacman.conf" <<EOF
+[options]
+Architecture = auto
+SigLevel = Required DatabaseOptional
+LocalFileSigLevel = Optional
+CacheDir = /var/cache/pacman/pkg/
+[orinos]
+SigLevel = Optional TrustAll
+Server = file://${REPO_ROOT}/packages/os/x86_64
+[orinos-build]
+SigLevel = Optional
+Server = file://${LOCAL_BUILD_REPO}
+EOF
+fi
 
 # packages.x86_64 is layered per mode: the mode file may REPLACE the
 # common file on a naive cp, so merge the two lists explicitly
