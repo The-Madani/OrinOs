@@ -166,20 +166,26 @@ with tempfile.TemporaryDirectory() as tmp:
     check('update repository preserves Arch configuration',
           all(s in configured for s in (
               '[options]\nArchitecture = auto', '[core]\nInclude =',
-              '[extra]\nInclude =')))
+               '[extra]\nInclude =')))
+    check('remote update repository requires trusted package and database signatures',
+          'SigLevel = Required TrustedOnly\n' in configured)
     with patch.object(backend, 'check_not_busy'), \
             patch.object(backend, 'check_target_disk'), \
             patch.object(backend, 'check_target_empty'), \
             patch.object(backend, 'check_boot_mode', return_value='uefi'), \
             patch.object(backend, 'arch_repositories_reachable',
-                         return_value=True), \
+                          return_value=True), \
+            patch.object(backend, 'load_trust', return_value=object()), \
+            patch.object(backend, 'verify_remote_database') as signed_database, \
             patch.object(backend, 'repository_available',
                          return_value=True) as repo_available:
         backend.preflight(dict(
             good, disk=str(path), target_repo_url=url), target)
         check('preflight expands pacman repository URL variables',
               repo_available.call_args_list[-1].args[0] ==
-              'https://example.test/orinos/x86_64/orinos.db')
+               'https://example.test/orinos/x86_64/orinos.db')
+        check('preflight authenticates the remote repository before disk operations',
+              signed_database.call_args.args[0] == url)
         repo_available.return_value = False
         try:
             backend.preflight(dict(good, disk=str(path)), target)

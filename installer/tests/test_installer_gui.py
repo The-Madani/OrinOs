@@ -87,6 +87,77 @@ check('no English text after switching to Persian', not untranslated,
       f'{len(untranslated)} untranslated: {untranslated[:5]}')
 print(f'      ({len(labels)} labels checked)')
 
+# Progress copy follows the actual package source: offline installs must not
+# promise downloads, in either language.
+wizard._set_progress_mode('offline')
+check('offline progress copy does not say it is downloading',
+      wizard.progress_text.text() == wizard.t['progress_text_offline']
+      and 'دانلود' not in wizard.progress_text.text())
+wizard.pick_language('en')
+wizard._set_progress_mode('offline')
+check('English offline progress copy describes the local repository',
+      wizard.progress_text.text() == wizard.t['progress_text_offline']
+      and 'local repository' in wizard.progress_text.text().lower()
+      and 'download' not in wizard.progress_text.text().lower())
+
+# The destructive confirmation names both available actions instead of
+# reusing the install button label for the affirmative action.
+class FakeMessageBox:
+    AcceptRole, RejectRole = 1, 2
+    instances = []
+
+    def __init__(self, _parent):
+        self.buttons = []
+        self._clicked = None
+        type(self).instances.append(self)
+
+    def setWindowTitle(self, _title):
+        pass
+
+    def setTextFormat(self, _format):
+        pass
+
+    def setText(self, _message):
+        pass
+
+    def setDefaultButton(self, button):
+        self.default_button = button
+
+    def setEscapeButton(self, button):
+        self.escape_button = button
+
+    def addButton(self, label, role):
+        token = object()
+        self.buttons.append((label, role, token))
+        return token
+
+    def exec(self):
+        self._clicked = self.buttons[0][2]
+
+    def clickedButton(self):
+        return self._clicked
+
+
+with patch.object(oi, 'QMessageBox', FakeMessageBox):
+    accepted = wizard._confirm(
+        wizard.t['cancel_install_confirm'],
+        accept_text=wizard.t['cancel_install_yes'],
+        reject_text=wizard.t['cancel_install_no'])
+dialog = FakeMessageBox.instances[-1]
+check('cancel confirmation offers cancel-install and keep-installing actions',
+      accepted and [button[:2] for button in dialog.buttons] == [
+          (wizard.t['cancel_install_yes'], FakeMessageBox.AcceptRole),
+           (wizard.t['cancel_install_no'], FakeMessageBox.RejectRole)])
+check('Enter and Escape default to keeping installation running',
+      dialog.default_button is dialog.buttons[1][2]
+      and dialog.escape_button is dialog.buttons[1][2])
+with patch.object(wizard, '_confirm', return_value=False) as confirm:
+    wizard.cancel_install()
+confirm.assert_called_once_with(
+    wizard.t['cancel_install_confirm'],
+    accept_text=wizard.t['cancel_install_yes'],
+    reject_text=wizard.t['cancel_install_no'])
+
 # --- Back button contract ---------------------------------------------------
 wizard.show()
 app.processEvents()
@@ -419,7 +490,11 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
         setting.write_text('https://example.test/orinos/$arch\n')
         check('baked repository setting survives a cleared environment',
               w.build_plan()['target_repo_url'] ==
-              'https://example.test/orinos/$arch')
+               'https://example.test/orinos/$arch')
+        w.net_online = False
+        check('offline installation retains the pinned future update setting',
+              w.build_plan()['target_repo_url'] == 'https://example.test/orinos/$arch')
+        w.net_online = True
         w.build_summary()
         check('summary uses the same baked setting as the plan',
               w.t['repo_snapshot'] not in w.summary_label.text())

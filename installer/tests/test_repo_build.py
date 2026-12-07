@@ -1,6 +1,7 @@
 """Build publication failures must preserve the previously published repo."""
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -46,6 +47,25 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (published / 'orinos.db.tar.gz').exists()
     assert not marker.exists()
     print('PASS  successful build publishes new repository')
+
+    # Fail both the publication move and its rollback. The EXIT trap must
+    # retain the staged previous repository instead of deleting its only copy.
+    (published / 'rollback-marker').write_text('preserve after failed rollback')
+    real_mv = shutil.which('mv')
+    assert real_mv
+    move = tools / 'mv'
+    move.write_text('#!/bin/sh\n'
+                    'if [ "$3" != "os/x86_64" ]; then exit 1; fi\n'
+                    f'exec {shlex.quote(real_mv)} "$@"\n')
+    move.chmod(0o755)
+    result = subprocess.run(['bash', 'build-repo.sh'], cwd=packages,
+                            env=env, capture_output=True, text=True)
+    assert result.returncode != 0
+    preserved = list(packages.glob('.orinos-build.*/previous/rollback-marker'))
+    assert len(preserved) == 1
+    assert preserved[0].read_text() == 'preserve after failed rollback'
+    assert 'previous repository preserved at' in result.stderr
+    print('PASS  failed publication and rollback preserve the previous repository')
 
     pkexec = tools / 'pkexec'
     pkexec.write_text('#!/bin/sh\nexit 0\n')

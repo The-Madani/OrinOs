@@ -5,6 +5,8 @@ noto-fonts
 noto-fonts-cjk
 noto-fonts-emoji
 orinos-desktop
+orinos-installer
+pyside6
 plasma
 sddm
 xdg-user-dirs

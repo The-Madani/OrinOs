@@ -103,6 +103,27 @@ class WizardDesign(unittest.TestCase):
         w.rb_auto.setChecked(True)
         self.assertFalse(w.manual_panel.isVisible())
 
+    def test_persian_names_keep_zwnj_while_technical_inputs_remain_ltr(self):
+        w = self.wizard
+        w.fullname_edit.setText('نام آزمایشی می‌روم')
+        w.pick_language('fa')
+        self.assertEqual(w.fullname_edit.text(), 'نام آزمایشی می‌روم')
+        self.assertEqual(w.fullname_edit.layoutDirection(), gui.Qt.RightToLeft)
+        for field in (w.username_edit, w.hostname_edit, w.device_combo, w.log_view):
+            self.assertEqual(field.layoutDirection(), gui.Qt.LeftToRight)
+            self.assertTrue(field.accessibleName())
+
+    def test_clipboard_and_saved_frontend_logs_redact_known_secrets(self):
+        w = self.wizard
+        w._log_secrets = ('fixture-secret-password',)
+        w._report_identities = ('private-fixture-user', 'private-fixture-host')
+        w._append_log('fixture-secret-password /home/private-fixture-user private-fixture-host')
+        self.assertNotIn('fixture-secret-password', w.log_view.toPlainText())
+        w.copy_log()
+        copied = app.clipboard().text()
+        for value in (*w._log_secrets, *w._report_identities):
+            self.assertNotIn(value, copied)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

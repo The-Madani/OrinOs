@@ -2,7 +2,7 @@
 
 pkgname=orinos-desktop
 pkgver=0.1.0
-pkgrel=6
+pkgrel=7
 pkgdesc="OrinOs Plasma theme, Kitty configuration and desktop defaults"
 arch=('any')
 license=('GPL-3.0-only')

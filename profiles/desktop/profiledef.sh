@@ -12,7 +12,9 @@ bootmodes=('bios.syslinux'
            'uefi.grub')
 pacman_conf="pacman.conf"
 airootfs_image_type="erofs"
-airootfs_image_tool_options=('-zlzma,109' -E 'ztailpacking')
+# Use ordinary LZMA compression and limit parallel workers. Extreme LZMA with
+# mkfs.erofs' default worker count saturated all CPU threads on modest hosts.
+airootfs_image_tool_options=('-zlzma,6' --workers=2 -E 'ztailpacking')
 file_permissions=(
   ["/etc/shadow"]="0:0:400"
   ["/etc/sudoers.d/orinos-live"]="0:0:440"

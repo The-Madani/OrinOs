@@ -1,0 +1,23 @@
+# Maintainer: OrinOs <https://github.com/The-Madani/OrinOs>
+pkgname=orinos-system
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="OrinOs full-system updates, private diagnostics and recovery guidance"
+arch=('any')
+license=('GPL-3.0-only')
+depends=('python' 'pacman' 'pacman-contrib' 'gnupg' 'systemd' 'util-linux' 'sudo')
+source=('orinos-system' 'system_tools.py' 'repository_trust.py'
+        'RECOVERY.md' 'RECOVERY.fa.md' 'PRIVACY.md' 'PRIVACY.fa.md')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+package() {
+    install -Dm755 "$srcdir/orinos-system" "$pkgdir/usr/bin/orinos-system"
+    for command in update diagnostics recovery; do
+        ln -s orinos-system "$pkgdir/usr/bin/orinos-$command"
+    done
+    install -Dm644 "$srcdir/system_tools.py" "$pkgdir/usr/lib/orinos/system_tools.py"
+    install -Dm644 "$srcdir/repository_trust.py" "$pkgdir/usr/lib/orinos/repository_trust.py"
+    for document in RECOVERY.md RECOVERY.fa.md PRIVACY.md PRIVACY.fa.md; do
+        install -Dm644 "$srcdir/$document" "$pkgdir/usr/share/doc/orinos/$document"
+    done
+}

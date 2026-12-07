@@ -12,7 +12,7 @@ if [[ $EUID -eq 0 ]]; then
     echo "Run the tests as a normal user; the build scripts reject root." >&2
     exit 1
 fi
-for dependency in "${PYTHON}" pacman loadkeys; do
+for dependency in "${PYTHON}" pacman loadkeys gpg gpgconf repo-add; do
     if ! command -v "${dependency}" >/dev/null 2>&1; then
         echo "Missing test dependency: ${dependency}. See docs/TESTING.md." >&2
         exit 1
@@ -40,6 +40,7 @@ echo "== installation flow and disk-write boundary =="
 
 echo
 echo "== offline repository and plan validation =="
+"${PYTHON}" "${TESTS_DIR}/test_offline_manifest.py"
 "${PYTHON}" "${TESTS_DIR}/test_offline_install.py"
 
 echo
@@ -63,6 +64,21 @@ echo "== ISO profile =="
 "${PYTHON}" "${TESTS_DIR}/test_iso_profile.py"
 
 echo
+echo "== local-only ISO build repository =="
+"${PYTHON}" "${TESTS_DIR}/test_iso_build_repo.py"
+
+echo
+echo "== release asset integrity and staging failures =="
+"${PYTHON}" "${TESTS_DIR}/test_release_assets.py"
+"${PYTHON}" "${TESTS_DIR}/test_release_quality.py"
+
+echo
+echo "== pinned repository signatures and explicit system tools =="
+"${PYTHON}" "${TESTS_DIR}/test_repository_trust.py"
+"${PYTHON}" "${TESTS_DIR}/test_system_tools.py"
+"${PYTHON}" "${TESTS_DIR}/test_report_privacy.py"
+
+echo
 echo "== branding =="
 "${PYTHON}" "${TESTS_DIR}/test_branding.py"
 
@@ -72,5 +88,6 @@ echo "== desktop identity and first-login defaults =="
 
 echo
 echo "== repository build and launcher =="
+"${PYTHON}" "${TESTS_DIR}/test_repo_publication.py"
 "${PYTHON}" "${TESTS_DIR}/test_repo_build.py"
 echo "All installer tests passed."

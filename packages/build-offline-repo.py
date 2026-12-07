@@ -7,7 +7,6 @@ exact names. Keep the old publication intact if resolution/copy/validation fails
 import argparse
 import importlib.util
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,6 +14,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from repo_support import (lock_path, publish_repository, repository_lock,
+                          require_space, validate_output)
 sys.path.insert(0, str(ROOT / 'installer'))
 from offline_repo import REPO_NAME, digest, resolve_packages, verify_repository
 
@@ -27,21 +29,28 @@ def requests():
     for packages in backend.DESKTOP_PACKAGES.values():
         wanted.update(packages)
     # archinstall selects these for filesystem/firmware/bootloader choices.
-    wanted.update(('mkinitcpio', 'btrfs-progs', 'dosfstools', 'xfsprogs',
-                   'f2fs-tools', 'amd-ucode', 'intel-ucode', 'refind', 'kbd'))
+    wanted.update(['mkinitcpio', *backend.LIBRARY_PACKAGES])
     return sorted(wanted)
 
 
 def build(destination, caches, *, check_only=False):
     destination = Path(destination).absolute()
+    caches = [Path(path) for path in caches]
+    custom = ROOT / 'packages/os/x86_64'
+    validate_output(destination, [custom, *caches, Path('/var/lib/pacman')])
     destination.parent.mkdir(parents=True, exist_ok=True)
+    with repository_lock(lock_path(destination)), \
+            repository_lock(ROOT / 'packages/.orinos-repo.lock', shared=True):
+        _build(destination, caches, custom, check_only=check_only)
+
+
+def _build(destination, caches, custom, *, check_only):
     with tempfile.TemporaryDirectory(prefix='.offline-build-', dir=destination.parent) as tmp:
         stage = Path(tmp)
         db = stage / 'db'
         (db / 'sync').mkdir(parents=True)
         for source in Path('/var/lib/pacman/sync').glob('*.db'):
             shutil.copyfile(source, db / 'sync' / source.name)
-        custom = ROOT / 'packages/os/x86_64'
         shutil.copyfile(custom / 'orinos.db', db / 'sync/orinos.db')
         config = stage / 'pacman.conf'
         # Server URLs are not contacted by -Sp; existing sync databases only.
@@ -69,6 +78,7 @@ def build(destination, caches, *, check_only=False):
                              f'See {report}\n' + '\n'.join(missing))
         if check_only:
             return
+        require_space(destination.parent, total)
         repository = stage / 'repository'
         repository.mkdir()
         records = []
@@ -90,15 +100,7 @@ def build(destination, caches, *, check_only=False):
                         database_sha256=digest(repository / f'{REPO_NAME}.db'))
         (repository / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
         verify_repository(repository)
-        previous = stage / 'previous'
-        if destination.exists():
-            destination.rename(previous)
-        try:
-            repository.rename(destination)
-        except BaseException:
-            if previous.exists():
-                previous.rename(destination)
-            raise
+        publish_repository(repository, destination)
         print(f'Published verified offline repository: {destination}', flush=True)
 
 

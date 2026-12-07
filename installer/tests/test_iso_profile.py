@@ -6,6 +6,8 @@ This reproduces what build-iso.sh does when it layers the profiles, without
 running mkarchiso. A package list that lost entries fails the build with a
 message about a boot loader, which is a long way from the cause.
 """
+import hashlib
+import json
 import subprocess  # noqa: E402
 import sys
 import tempfile  # noqa: E402
@@ -35,6 +37,33 @@ check('build-iso.sh merges both package lists',
 check('the merge keeps the common list',
       'profiles/common/packages.x86_64' in build_iso,
       'the common list is not part of the merge')
+check('installer tests do not trigger an OrinOs package rebuild',
+      '"${REPO_ROOT}/installer/tests"' not in build_iso
+      and '"${REPO_ROOT}/installer/install.py"' in build_iso,
+      'only packaged installer sources should stale the repository')
+
+# Repeated builds should clean only their own generated tree, avoid a costly
+# recursive chmod over gigabytes, check free space, and yield CPU/I/O priority.
+check('build-iso.sh does not delete the entire work directory',
+      'rm -rf "${BUILD_DIR}"' not in build_iso
+      and 'MKARCHISO_WORK="${BUILD_DIR}/mkarchiso-${MODE}"' in build_iso,
+      'cleanup must stay within the selected mode build tree')
+check('build-iso.sh skips recursive chmod cleanup',
+      'chmod -R u+w "${BUILD_DIR}"' not in build_iso,
+      'recursive chmod needlessly walks the full generated tree')
+check('build-iso.sh checks free space before mkarchiso',
+      'MIN_BUILD_KIB=$((20 * 1024 * 1024))' in build_iso
+      and build_iso.index('MIN_BUILD_KIB=') < build_iso.index('sudo --preserve-env'),
+      'a low-space build should stop before compression starts')
+check('mkarchiso runs at reduced CPU and I/O priority',
+      'sudo --preserve-env=SOURCE_DATE_EPOCH nice -n 10 ionice -c 2 -n 7 mkarchiso' in build_iso,
+      'the ISO build should yield to interactive work')
+
+desktop_profile = (REPO / 'profiles/desktop/profiledef.sh').read_text()
+check('EROFS compression uses normal LZMA and at most two workers',
+      "'-zlzma,6' --workers=2" in desktop_profile
+      and "'-zlzma,109'" not in desktop_profile,
+      'avoid extreme compression and default all-core worker count')
 
 # The [orinos] repository ships on the medium and is served from
 # /orinos-repo at runtime. Build-time pacstrap runs on the host, where that
@@ -134,6 +163,23 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copy2(REPO / 'build-iso.sh', checkout)
     shutil.copytree(REPO / 'profiles', checkout / 'profiles', symlinks=True)
     (checkout / 'installer').mkdir()
+    (checkout / 'installer/gui').mkdir(parents=True)
+    for source in ('install.py', 'offline_repo.py', 'gui/orinos_installer.py'):
+        (checkout / 'installer' / source).write_text('synthetic packaged source')
+    shutil.copy2(REPO / 'installer/offline_repo.py', checkout / 'installer/offline_repo.py')
+    for name in ('repository_trust.py', 'privacy.py'):
+        shutil.copy2(REPO / 'installer' / name, checkout / 'installer' / name)
+    (checkout / 'docs').mkdir()
+    for name in ('RECOVERY.md', 'RECOVERY.fa.md', 'PRIVACY.md', 'PRIVACY.fa.md'):
+        shutil.copy2(REPO / 'docs' / name, checkout / 'docs' / name)
+    (checkout / 'scripts').mkdir()
+    shutil.copy2(REPO / 'scripts/capture-build-inputs.py', checkout / 'scripts')
+    shutil.copy2(REPO / '.gitignore', checkout)
+    subprocess.run(['git', 'init', '-q', str(checkout)], check=True)
+    subprocess.run(['git', '-C', str(checkout), 'add', 'build-iso.sh'], check=True)
+    subprocess.run(['git', '-C', str(checkout), '-c', 'user.name=OrinOs fixture',
+                    '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                    'commit', '-qm', 'synthetic profile fixture'], check=True)
     (checkout / 'packages/orinos-installer').mkdir(parents=True)
 
     # Synthetic artifacts only: mkarchiso is stubbed below. Test assembly
@@ -148,29 +194,56 @@ with tempfile.TemporaryDirectory() as tmp:
 
     offline = checkout / 'packages/offline/x86_64'
     offline.mkdir(parents=True)
-    (offline / 'manifest.json').write_text('{"format": 1}\n')
     (offline / 'orinos-offline.db').write_bytes(b'synthetic offline database')
     (offline / 'orinos.db').symlink_to('orinos-offline.db')
     offline_package = 'base-fixture-1-any.pkg.tar.zst'
     (offline / offline_package).write_bytes(b'synthetic offline archive')
+    (offline / package_name).write_bytes(package)
+    (offline / 'manifest.json').write_text(json.dumps({
+        'format': 1, 'requested': ['base', 'orinos-fixture'],
+        'database_sha256': hashlib.sha256(b'synthetic offline database').hexdigest(),
+        'packages': [
+            {'name': name, 'version': '1-1', 'filename': filename,
+             'size': (offline / filename).stat().st_size,
+             'sha256': hashlib.sha256((offline / filename).read_bytes()).hexdigest()}
+            for name, filename in [('base', offline_package),
+                                   ('orinos-fixture', package_name)]],
+    }))
 
     bindir = checkout / 'bin'
     bindir.mkdir()
-    (bindir / 'sudo').write_text('#!/bin/sh\nexec "$@"\n')
+    (bindir / 'sudo').write_text('#!/bin/sh\n'
+                               '[ "$1" != --preserve-env=SOURCE_DATE_EPOCH ] || shift\n'
+                               'exec "$@"\n')
+    (bindir / 'df').write_text(
+        '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n"'
+        '\nprintf "fixture 40000000 0 40000000 0%% /\\n"\n')
     (bindir / 'mkarchiso').write_text(
         '#!/bin/sh\nprintf "%s\\n" "$@" > "$ORINOS_TEST_MKARCHISO_ARGS"\n')
     for executable in bindir.iterdir():
         executable.chmod(0o755)
     env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}')
+    env['SOURCE_DATE_EPOCH'] = '1700000000'
+    env.pop('ORINOS_UPDATE_REPO_URL', None)
+    env.pop('ORINOS_UPDATE_TRUST_DIR', None)
     for mode in MODES:
+        unrelated_work = checkout / 'work/unrelated.txt'
+        unrelated_work.parent.mkdir(parents=True, exist_ok=True)
+        unrelated_work.write_text('keep this user data')
         args_file = checkout / f'{mode}.mkarchiso-args'
         env['ORINOS_TEST_MKARCHISO_ARGS'] = str(args_file)
         result = subprocess.run(['bash', str(checkout / 'build-iso.sh'), mode],
                                 env=env, capture_output=True, text=True)
         check(f'{mode}: actual profile assembly succeeds',
               result.returncode == 0, result.stderr)
+        check(f'{mode}: unrelated work files survive build preparation',
+              unrelated_work.read_text() == 'keep this user data')
         assembled = checkout / f'work/{mode}-profile'
         embedded = assembled / 'airootfs/opt/orinos-repo/x86_64'
+        record = json.loads((assembled / 'airootfs/usr/share/orinos/build-info.json').read_text())
+        check(f'{mode}: source provenance and fixed build epoch are embedded',
+              record['variant'] == mode and record['source_date_epoch'] == 1700000000
+              and len(record['source_commit']) == 40 and record['source_dirty'] is True)
         check(f'{mode}: embedded database resolves by pacman name',
               (embedded / 'orinos.db').is_file() and
               (embedded / 'orinos.db').read_bytes() == database)
@@ -216,6 +289,28 @@ with tempfile.TemporaryDirectory() as tmp:
           and f'Server = file://{repository}' in config)
     check('local-only build trusts the unsigned local build database',
           '[orinos-build]\nSigLevel = Optional\n' in config)
+
+    # Malformed snapshots and changed package bytes must fail before replacing
+    # a staged profile or invoking even the stubbed mkarchiso.
+    staged_marker = checkout / 'work/desktop-profile/keep-until-inputs-valid'
+    staged_marker.write_text('previous staging')
+    args_file.unlink()
+    good_manifest = (offline / 'manifest.json').read_text()
+    invalid = json.loads(good_manifest)
+    invalid['packages'] = {}
+    (offline / 'manifest.json').write_text(json.dumps(invalid))
+    result = subprocess.run(['bash', str(checkout / 'build-iso.sh'), 'desktop'],
+                            env=env, capture_output=True, text=True)
+    check('malformed offline manifest stops before cleanup and build',
+          result.returncode != 0 and staged_marker.is_file()
+          and not args_file.exists() and 'Invalid offline manifest' in result.stderr)
+    (offline / 'manifest.json').write_text(good_manifest)
+    (repository / package_name).write_bytes(b'changed package after offline snapshot')
+    result = subprocess.run(['bash', str(checkout / 'build-iso.sh'), 'desktop'],
+                            env=env, capture_output=True, text=True)
+    check('changed OrinOs package stops before cleanup and build',
+          result.returncode != 0 and staged_marker.is_file()
+          and not args_file.exists() and 'Offline OrinOs packages changed' in result.stderr)
 
 print()
 if failures:

@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "checks": [
+    {"id": "source-checks", "variants": ["desktop", "terminal"], "description": "Source, package metadata and translation checks pass"},
+    {"id": "regressions", "variants": ["desktop", "terminal"], "description": "The completed source snapshot passes the unprivileged regression suite"},
+    {"id": "build-provenance", "variants": ["desktop", "terminal"], "description": "Embedded build record, source commit and saved ISO package list agree"},
+    {"id": "live-uefi", "variants": ["desktop", "terminal"], "description": "Fresh ISO reaches its live session in UEFI mode"},
+    {"id": "live-bios", "variants": ["desktop", "terminal"], "description": "Fresh ISO reaches its live session in the advertised BIOS mode"},
+    {"id": "recovery-guide", "variants": ["desktop", "terminal"], "description": "Installed local recovery guides and read-only inspection work"},
+    {"id": "private-diagnostics", "variants": ["desktop", "terminal"], "description": "Local report contains only its documented fields and performs no upload"},
+    {"id": "performance-baseline", "variants": ["desktop", "terminal"], "description": "Repeatable idle, boot and load measurements recorded for the named test profile"},
+    {"id": "archinstall-contract", "variants": ["desktop"], "description": "Real archinstall model and minimal-install contract checks pass"},
+    {"id": "offline-erase-install", "variants": ["desktop"], "description": "Complete graphical UEFI install with networking disabled on a disposable disk"},
+    {"id": "installed-login", "variants": ["desktop"], "description": "Boot without ISO and log into the created account; identity and files are correct"},
+    {"id": "manual-partitioning", "variants": ["desktop"], "description": "Install into free space without changing a preserved test partition"},
+    {"id": "encrypted-root", "variants": ["desktop"], "description": "Encrypted root installs, prompts for its passphrase and boots"},
+    {"id": "cancellation", "variants": ["desktop"], "description": "Cancellation before and after writes reports the state and completes target cleanup"},
+    {"id": "repository-refusal", "variants": ["desktop"], "description": "Corrupt or incomplete offline repository is rejected before disk writes"},
+    {"id": "english-persian", "variants": ["desktop"], "description": "English/Persian installer, desktop typing, ZWNJ and language switching work"},
+    {"id": "accessibility", "variants": ["desktop"], "description": "Keyboard-only flow, spoken field labels, focus, mixed text and enlarged fonts checked"},
+    {"id": "network-audio", "variants": ["desktop"], "description": "Networking, DNS, audio output and microphone work on the declared profile"},
+    {"id": "session-power", "variants": ["desktop"], "description": "Screen lock, logout, reboot and shutdown work"},
+    {"id": "suspend-resume", "variants": ["desktop"], "allow_na_candidate": true, "description": "Suspend/resume works on supported hardware; explain any VM limitation"},
+    {"id": "full-upgrade", "variants": ["desktop"], "daily_only": true, "description": "Full Arch and OrinOs upgrade completes and the installed system reboots"},
+    {"id": "signed-updates", "variants": ["desktop", "terminal"], "daily_only": true, "description": "Hosted HTTPS repository and pinned-key mandatory signatures work"},
+    {"id": "signature-rejection", "variants": ["desktop", "terminal"], "daily_only": true, "description": "Tampered archives/database and unknown, expired or revoked keys are refused"},
+    {"id": "key-recovery", "variants": ["desktop", "terminal"], "daily_only": true, "description": "Documented key rotation/revocation recovery exercised without disabling verification"},
+    {"id": "personal-backup-restore", "variants": ["desktop"], "daily_only": true, "description": "External personal-data backup restored into a separate location and verified"}
+  ]
+}

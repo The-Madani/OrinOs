@@ -1,5 +1,5 @@
 NAME="OrinOs"
-PRETTY_NAME="OrinOs (PoC install)"
+PRETTY_NAME="OrinOs"
 ID=orinos
 BUILD_ID=rolling
 ANSI_COLOR="0;38;2;0;180;170"

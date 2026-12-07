@@ -34,3 +34,4 @@ packages/offline/
 profiles/*/airootfs/opt/orinos-cache/
 packages/.orinos-build.*/
 packages/.orinos-repo.lock
+/.orinos-iso.lock

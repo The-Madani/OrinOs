@@ -1,0 +1,6 @@
+#!/usr/bin/python3
+"""All entry points use the distribution-owned module, never the working directory."""
+import sys
+sys.path.insert(0, '/usr/lib/orinos')
+from system_tools import main
+sys.exit(main())

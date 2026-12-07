@@ -96,6 +96,10 @@ def _self_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 SELF_DIR = _self_dir()
+sys.path.insert(0, str(Path(SELF_DIR) if (Path(SELF_DIR) / 'privacy.py').is_file()
+                       else Path(SELF_DIR).parent))
+from privacy import plan_secrets, private_plan, redact_text
+
 if os.path.isfile(f'{SELF_DIR}/install.py'):
     # installed package layout (orinos-installer ships the backend next
     # to the frontend); branding comes from the orinos-branding package
@@ -122,7 +126,6 @@ QWidget {{
     background: {BRAND_BG};
     color: {BRAND_TEXT};
     font-family: "Noto Sans";
-    font-size: 14px;
 }}
 QWidget#wizardSidebar {{ background: #151d25; }}
 QWidget#wizardSidebar QLabel {{ background: transparent; }}
@@ -415,20 +418,27 @@ LANGUAGES = {
         'stage_partitioning': 'Partitioning the disk…',
         'stage_mounting': 'Mounting partitions…',
         'stage_base_system': 'Installing the base system…',
-        'stage_packages': 'Downloading and installing packages…',
+        'stage_packages': 'Installing packages…',
         'stage_bootloader': 'Installing the bootloader…',
         'stage_users': 'Creating your account…',
         'stage_branding': 'Applying OrinOs branding…',
         'progress_title': 'Installing OrinOs',
-        'progress_text': 'Downloading packages and setting up your system. '
-                         'This takes a while — do not power off the machine.',
+        'progress_text_online': 'Downloading and installing packages and '
+                                'setting up your system. This can take a while '
+                                '— keep your computer powered on.',
+        'progress_text_offline': 'Installing packages from the local '
+                                 'repository and setting up your system. '
+                                 'This can take a while — keep your computer '
+                                 'powered on.',
         'done_title': 'Installation complete',
         'done_text': 'OrinOs has been installed on your computer.',
         'done_next': 'Remove the installation medium and press Reboot to '
                      'start your new system.',
         'release_notes': 'Show release notes after reboot',
         'reboot': 'Reboot now',
-        'copy_log': 'Copy log',
+        'copy_log': 'Copy report',
+        'report_privacy': 'The report stays on this device. Review the copied text before sharing it.',
+        'installation_log': 'Installation details',
         'quit': 'Quit installer',
         'error': 'Error',
         'warning': 'Warning',
@@ -446,6 +456,10 @@ LANGUAGES = {
         'hostname_hint': 'Lowercase letters, digits and hyphens',
         'cancelled': 'Cancelled by the user',
         'stage_cancelled': 'Installation cancelled',
+        'cancel_install_confirm': 'Cancel the installation? Changes already '
+                                  'written to the target disk will remain.',
+        'cancel_install_yes': 'Cancel installation',
+        'cancel_install_no': 'Keep installing',
         'quit_confirm': 'Close the installer?',
         'yes': 'Yes',
         'no': 'No',
@@ -618,20 +632,26 @@ LANGUAGES = {
         'stage_partitioning': 'پارتیشن‌بندی دیسک…',
         'stage_mounting': 'مانت کردن پارتیشن‌ها…',
         'stage_base_system': 'نصب سیستم پایه…',
-        'stage_packages': 'دانلود و نصب بسته‌ها…',
+        'stage_packages': 'در حال نصب بسته‌ها…',
         'stage_bootloader': 'نصب بوت‌لودر…',
         'stage_users': 'ساخت حساب کاربری…',
         'stage_branding': 'اعمال هویت OrinOs…',
         'progress_title': 'در حال نصب OrinOs',
-        'progress_text': 'در حال دانلود بسته‌ها و راه‌اندازی سیستم. '
-                         'کمی طول می‌کشد — رایانه را خاموش نکنید.',
+        'progress_text_online': 'در حال دریافت و نصب بسته‌ها و راه‌اندازی '
+                                'سیستم. ممکن است کمی طول بکشد — رایانه را '
+                                'روشن نگه دارید.',
+        'progress_text_offline': 'در حال نصب بسته‌ها از مخزن محلی و '
+                                 'راه‌اندازی سیستم. ممکن است کمی طول بکشد — '
+                                 'رایانه را روشن نگه دارید.',
         'done_title': 'نصب کامل شد',
         'done_text': 'OrinOs روی رایانه شما نصب شد.',
         'done_next': 'رسانه نصب را خارج کنید و دکمه راه‌اندازی دوباره را '
                      'برای ورود به سیستم جدید بزنید.',
         'release_notes': 'نمایش یادداشت انتشار پس از راه‌اندازی',
         'reboot': 'راه‌اندازی دوباره',
-        'copy_log': 'کپی لاگ',
+        'copy_log': 'کپی گزارش',
+        'report_privacy': 'گزارش روی همین دستگاه می‌ماند. متن کپی‌شده را پیش از اشتراک بررسی کنید.',
+        'installation_log': 'جزئیات نصب',
         'quit': 'خروج از نصاب',
         'error': 'خطا',
         'warning': 'هشدار',
@@ -649,6 +669,10 @@ LANGUAGES = {
         'hostname_hint': 'فقط حروف کوچک انگلیسی، ارقام و خط تیره',
         'cancelled': 'توسط کاربر لغو شد',
         'stage_cancelled': 'نصب لغو شد',
+        'cancel_install_confirm': 'نصب لغو شود؟ تغییراتی که تا اینجا روی '
+                                  'دیسک مقصد نوشته شده‌اند باقی می‌مانند.',
+        'cancel_install_yes': 'لغو نصب',
+        'cancel_install_no': 'ادامهٔ نصب',
         'quit_confirm': 'نصاب بسته شود؟',
         'yes': 'بله',
         'no': 'خیر',
@@ -1054,6 +1078,11 @@ class DiskMap(QWidget):
 class Wizard(QWidget):
     def __init__(self):
         super().__init__()
+        self.setLayoutDirection(Qt.LeftToRight)
+        font = self.font()
+        if 0 < font.pointSizeF() < 10.5:
+            font.setPointSizeF(10.5)
+            self.setFont(font)
         self.lang = 'en'
         self.t = LANGUAGES['en']
         self.disk_mode = 'auto'
@@ -1086,6 +1115,8 @@ class Wizard(QWidget):
         self.install_running = False
         self._plan_file = None
         self.log_path = None
+        self._log_secrets = ()
+        self._report_identities = ()
         self.stack = QStackedWidget()
         self.pages = {}
         self.page_titles = {}
@@ -1100,10 +1131,16 @@ class Wizard(QWidget):
         window_layout = QHBoxLayout(self)
         window_layout.setContentsMargins(0, 0, 0, 0)
         window_layout.setSpacing(0)
-        self.sidebar = QWidget()
+        self.sidebar = QScrollArea()
         self.sidebar.setObjectName('wizardSidebar')
         self.sidebar.setFixedWidth(184)
-        rail = QVBoxLayout(self.sidebar)
+        self.sidebar.setWidgetResizable(True)
+        self.sidebar.setFrameShape(QScrollArea.NoFrame)
+        self.sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        rail_content = QWidget()
+        rail_content.setObjectName('wizardSidebar')
+        self.sidebar.setWidget(rail_content)
+        rail = QVBoxLayout(rail_content)
         rail.setContentsMargins(20, 30, 16, 24)
         logo = QLabel()
         if os.path.isfile(BRANDING_LOGO):
@@ -1410,7 +1447,39 @@ class Wizard(QWidget):
         # Defaults so a lazy user can reach "Install" by clicking Next only.
         self._apply_recommended_defaults()
         self._mark_recommended_options()
+        self._apply_accessibility()
         self.stack.setCurrentIndex(0)
+
+    def _apply_accessibility(self):
+        """Give input controls stable spoken labels and preserve technical text direction."""
+        fields = {
+            'fullname_edit': 'full_name', 'username_edit': 'username',
+            'password_edit': 'password', 'password2_edit': 'password_again',
+            'hostname_edit': 'hostname', 'rootpass_edit': 'root_password',
+            'rootpass2_edit': 'root_password_again', 'enc_pass': 'encryption_password',
+            'enc_pass2': 'encryption_confirm', 'device_combo': 'device',
+            'tz_combo': 'timezone', 'kb_combo': 'keyboard_layout',
+            'fs_combo': 'root_fs', 'label_edit': 'disk_label',
+            'bootloader_combo': 'bootloader', 'swap_spin': 'swap_size',
+        }
+        for name, key in fields.items():
+            widget = getattr(self, name)
+            widget.setAccessibleName(self.t[key])
+            if name not in ('fullname_edit',):
+                widget.setLayoutDirection(Qt.LeftToRight)
+                if isinstance(widget, (QLineEdit, QSpinBox)):
+                    widget.setAlignment(Qt.AlignLeft)
+        self.log_view.setLayoutDirection(Qt.LeftToRight)
+        self.log_view.setAccessibleName(self.t['installation_log'])
+        self.progress_bar.setAccessibleName(self.t['progress_title'])
+        self.strength_bar.setAccessibleName(self.t['password_strength'])
+        self.partition_table.setAccessibleName(self.t['disk_title'])
+        self.req_table.setAccessibleName(self.t['requirements'])
+        for form in self.findChildren(QFormLayout):
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        for label in self.findChildren(QLabel):
+            if label.textFormat() == Qt.AutoText:
+                label.setTextFormat(Qt.PlainText)
 
     def _mark_recommended_options(self):
         """Tag the option the documentation recommends on every choice.
@@ -1459,6 +1528,7 @@ class Wizard(QWidget):
         QApplication.setLayoutDirection(
             Qt.RightToLeft if code == 'fa' else Qt.LeftToRight
         )
+        self.setLayoutDirection(Qt.RightToLeft if code == 'fa' else Qt.LeftToRight)
         self._rebuild()
         self.stack.setCurrentIndex(1)
 
@@ -1472,7 +1542,7 @@ class Wizard(QWidget):
     # ---------- page 1: welcome ----------
     def _build_welcome(self):
         layout = self._page('welcome', self.t['welcome_title'],
-                            subtitle=self.t['welcome_hint'])
+                            subtitle=self.t['welcome_hint'], scroll=True)
         text = QLabel(self.t['welcome_text'])
         text.setWordWrap(True)
         layout.addWidget(text)
@@ -1485,7 +1555,8 @@ class Wizard(QWidget):
         self.req_table.horizontalHeader().setSectionResizeMode(
             QHeaderView.Stretch)
         self.req_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.req_table.setMaximumHeight(160)
+        self.req_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.req_table.setMinimumHeight(4 * self.fontMetrics().height() + 100)
         layout.addWidget(self.req_table)
         self.net_label = QLabel('')
         self.net_label.setWordWrap(True)
@@ -1717,7 +1788,7 @@ class Wizard(QWidget):
         advanced.addWidget(enc_box)
 
         # swap
-        swap_row = QHBoxLayout()
+        swap_row = QVBoxLayout()
         self.swap_group = QButtonGroup(self)
         self.rb_swap_none = QRadioButton(self.t['swap_none'])
         self.rb_swap_file = QRadioButton(self.t['swap_file'])
@@ -1731,26 +1802,24 @@ class Wizard(QWidget):
         self.swap_spin.setSingleStep(512)
         self.swap_spin.setValue(8192)
         self.swap_spin.setSuffix(' MiB')
-        swap_row.addSpacing(10)
-        swap_row.addWidget(QLabel(self.t['swap_size']))
-        swap_row.addWidget(self.swap_spin)
-        swap_row.addStretch()
+        swap_size_row = QHBoxLayout()
+        swap_label = QLabel(self.t['swap_size'])
+        swap_label.setBuddy(self.swap_spin)
+        swap_size_row.addWidget(swap_label)
+        swap_size_row.addWidget(self.swap_spin)
+        swap_size_row.addStretch()
+        swap_row.addLayout(swap_size_row)
         advanced.addLayout(swap_row)
 
         # Root filesystem type and volume label (erase mode).
-        opts_row = QHBoxLayout()
-        opts_row.addWidget(QLabel(self.t['root_fs'] + ':'))
+        opts_row = QFormLayout()
         self.fs_combo = QComboBox()
         for fs in ('ext4', 'btrfs', 'xfs'):
             self.fs_combo.addItem(fs, fs)
         self.fs_combo.setToolTip(self.t['fstype_hint'])
-        opts_row.addWidget(self.fs_combo)
-        opts_row.addSpacing(16)
-        opts_row.addWidget(QLabel(self.t['disk_label'] + ':'))
+        opts_row.addRow(self.t['root_fs'], self.fs_combo)
         self.label_edit = QLineEdit('orinos')
-        self.label_edit.setMaximumWidth(190)
-        opts_row.addWidget(self.label_edit)
-        opts_row.addStretch()
+        opts_row.addRow(self.t['disk_label'], self.label_edit)
         advanced.addLayout(opts_row)
 
         boot_row = QHBoxLayout()
@@ -2068,13 +2137,15 @@ class Wizard(QWidget):
         self.bootloader_target = self.bootloader_combo.currentText()
         self.stack.setCurrentIndex(5)
 
-    def _confirm(self, message):
+    def _confirm(self, message, *, accept_text=None, reject_text=None):
         box = QMessageBox(self)
         box.setWindowTitle(self.t['warning'] if hasattr(self, 't') else '')
         box.setTextFormat(Qt.PlainText)
         box.setText(message)
-        yes = box.addButton(self.t['install'], QMessageBox.AcceptRole)
-        box.addButton(self.t['cancel'], QMessageBox.RejectRole)
+        yes = box.addButton(accept_text or self.t['yes'], QMessageBox.AcceptRole)
+        no = box.addButton(reject_text or self.t['no'], QMessageBox.RejectRole)
+        box.setDefaultButton(no)
+        box.setEscapeButton(no)
         box.exec()
         return box.clickedButton() is yes
 
@@ -2153,40 +2224,46 @@ class Wizard(QWidget):
             f'QProgressBar::chunk {{ background: {colors[score]}; }}')
 
     def validate_user(self):
+        def error(key, field):
+            self.user_status.setText(self.t[key])
+            field.setFocus(Qt.OtherFocusReason)
+
         user = self.username_edit.text().strip()
         pw = self.password_edit.text()
         if any(c in self.fullname_edit.text() for c in ':\x00\n\r,='):
-            self.user_status.setText(self.t['fullname_invalid'])
+            error('fullname_invalid', self.fullname_edit)
             return
         if any(c in value for value in (pw, self.rootpass_edit.text())
                for c in '\x00\r\n'):
-            self.user_status.setText(self.t['password_invalid'])
+            error('password_invalid', self.password_edit)
             return
         if not (user and pw and self.hostname_edit.text().strip()):
-            self.user_status.setText(self.t['user_warn'])
+            field = (self.username_edit if not user else self.password_edit if not pw
+                     else self.hostname_edit)
+            error('user_warn', field)
             return
         if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?',
                             self.hostname_edit.text().strip()):
-            self.user_status.setText(self.t['hostname_invalid'])
+            error('hostname_invalid', self.hostname_edit)
             return
         if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', user):
-            self.user_status.setText(self.t['username_invalid'])
+            error('username_invalid', self.username_edit)
             return
         if user in existing_usernames():
-            self.user_status.setText(self.t['user_exists'])
+            error('user_exists', self.username_edit)
             return
         if pw != self.password2_edit.text():
-            self.user_status.setText(self.t['password_mismatch'])
+            error('password_mismatch', self.password2_edit)
             return
         if len(pw) < 6:
-            self.user_status.setText(self.t['password_weak'])
+            error('password_weak', self.password_edit)
             return
         rootpw = self.rootpass_edit.text()
         if rootpw and rootpw != self.rootpass2_edit.text():
-            self.user_status.setText(self.t['password_mismatch'])
+            error('password_mismatch', self.rootpass2_edit)
             return
         if rootpw and len(rootpw) < 6:
-            self.user_status.setText(self.t['password_weak'])
+            error('password_weak', self.rootpass_edit)
             return
         self.desktop_variant = ('full' if self.rb_desktop_full.isChecked()
                                 else 'minimal')
@@ -2198,7 +2275,7 @@ class Wizard(QWidget):
 
     # ---------- page 6: summary ----------
     def _build_summary(self):
-        layout = self._page('summary', self.t['summary_title'])
+        layout = self._page('summary', self.t['summary_title'], scroll=True)
         self.summary_label = QLabel('')
         self.summary_label.setWordWrap(True)
         self.summary_label.setTextFormat(Qt.RichText)
@@ -2276,9 +2353,9 @@ class Wizard(QWidget):
     # ---------- page 7: progress ----------
     def _build_progress(self):
         layout = self._page('progress', self.t['progress_title'])
-        text = QLabel(self.t['progress_text'])
-        text.setWordWrap(True)
-        layout.addWidget(text)
+        self.progress_text = QLabel(self.t['progress_text_online'])
+        self.progress_text.setWordWrap(True)
+        layout.addWidget(self.progress_text)
 
         # Current stage + real percentage driven by backend stage markers.
         self.stage_label = QLabel('')
@@ -2383,7 +2460,7 @@ class Wizard(QWidget):
         if not repo_url:
             raise ValueError(self.t['repo_missing'])
         plan['repo_url'] = repo_url
-        update_repo = '' if offline else update_repo_url()
+        update_repo = update_repo_url()
         if update_repo:
             plan['target_repo_url'] = update_repo
         return plan
@@ -2396,6 +2473,10 @@ class Wizard(QWidget):
         except (ValueError, StopIteration) as exc:
             QMessageBox.warning(self, self.t['error'], str(exc))
             return
+        self._set_progress_mode(plan['install_mode'])
+        self._log_secrets = plan_secrets(plan)
+        self._report_identities = tuple(plan.get(key, '')
+                                        for key in ('user', 'full_name', 'hostname'))
         fd = None
         try:
             fd, plan_file = tempfile.mkstemp(prefix='orinos-plan-', suffix='.json')
@@ -2425,7 +2506,7 @@ class Wizard(QWidget):
             f"{plan['disk']}, desktop={plan['desktop']}")
 
         self.worker = InstallWorker(cmd, self)
-        self.worker.log.connect(self.log_view.appendPlainText)
+        self.worker.log.connect(self._append_log)
         self.worker.stage.connect(self._on_stage)
         self.worker.finished.connect(self._on_finished)
         try:
@@ -2435,6 +2516,14 @@ class Wizard(QWidget):
             self.install_running = False
             self._remove_plan()
             raise
+
+    def _set_progress_mode(self, install_mode):
+        key = ('progress_text_offline' if install_mode == 'offline'
+               else 'progress_text_online')
+        self.progress_text.setText(self.t[key])
+
+    def _append_log(self, text):
+        self.log_view.appendPlainText(redact_text(text, self._log_secrets))
 
     def _on_stage(self, name):
         # Advance the bar by the cumulative weight of finished stages so the
@@ -2451,7 +2540,10 @@ class Wizard(QWidget):
             if name != 'done' else self.t['done_title'])
 
     def cancel_install(self):
-        if not self._confirm(self.t['cancel'] + '?'):
+        if not self._confirm(
+                self.t['cancel_install_confirm'],
+                accept_text=self.t['cancel_install_yes'],
+                reject_text=self.t['cancel_install_no']):
             return
         if getattr(self, 'worker', None):
             self.worker.cancel()
@@ -2477,11 +2569,7 @@ class Wizard(QWidget):
             with open(self._plan_file or os.devnull) as fh:
                 # The plan carries the user's password; it is not written out.
                 plan = json.load(fh)
-                plan.pop('password', None)
-                plan.pop('root_password', None)
-                if 'encryption' in plan:
-                    plan['encryption'] = {'password': '<redacted>'}
-                header.append(json.dumps(plan, indent=2))
+                header.append(json.dumps(private_plan(plan), indent=2, ensure_ascii=False))
         except (OSError, ValueError):
             header.append('(plan unavailable)')
         header += ['', '--- transcript ---']
@@ -2490,8 +2578,8 @@ class Wizard(QWidget):
             fd, path = tempfile.mkstemp(prefix='orinos-install-log-',
                                         suffix='.txt')
             with os.fdopen(fd, 'w') as fh:
-                fh.write('\n'.join(header))
-                fh.write(self.log_view.toPlainText())
+                fh.write(redact_text('\n'.join(header) + '\n' + self.log_view.toPlainText(),
+                                     self._log_secrets))
                 fh.write('\n')
         except OSError:
             return
@@ -2565,6 +2653,9 @@ class Wizard(QWidget):
         hint.setWordWrap(True)
         hint.setStyleSheet(f'color: {BRAND_TEAL};')
         layout.addWidget(hint)
+        privacy = QLabel(self.t['report_privacy'])
+        privacy.setWordWrap(True)
+        layout.addWidget(privacy)
         row = QHBoxLayout()
         quit_btn = QPushButton(self.t['quit'])
         quit_btn.clicked.connect(QApplication.quit)
@@ -2583,11 +2674,9 @@ class Wizard(QWidget):
         layout.addLayout(row)
 
     def copy_log(self):
-        """Put the run's log on the clipboard so it can be pasted anywhere."""
-        if self.log_path and os.path.isfile(self.log_path):
-            text = self.log_view.toPlainText()
-        else:
-            text = self.log_view.toPlainText()
+        """Copy a local preview with known secrets and account identities redacted."""
+        text = redact_text(self.log_view.toPlainText(), self._log_secrets,
+                           self._report_identities)
         QApplication.clipboard().setText(text)
         if self.log_path:
             self.copy_log_btn.setText(

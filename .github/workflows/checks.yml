@@ -1,0 +1,47 @@
+name: Source checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_regression:
+        description: Run the regression suite (no ISO build or VM)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    timeout-minutes: 20
+    steps:
+      - name: Install build metadata dependencies
+        run: pacman -Syu --noconfirm --needed git python bash
+      - uses: actions/checkout@v4
+      - name: Check source, packaging and translations
+        run: python scripts/check-source.py
+
+  regression:
+    if: github.event_name != 'workflow_dispatch' || inputs.run_regression
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 30
+    steps:
+      - run: pacman -Syu --noconfirm --needed git python pyside6 kbd fish kitty gnupg archinstall
+      - uses: actions/checkout@v4
+      - name: Run as an unprivileged build user
+        run: |
+          useradd -m ci
+          chown -R ci:ci "$GITHUB_WORKSPACE"
+          runuser -u ci -- env HOME=/home/ci QT_QPA_PLATFORM=offscreen \
+            bash installer/tests/run-tests.sh
+      - name: Check the real archinstall contracts without host discovery
+        run: runuser -u ci -- python installer/tests/test_archinstall_contract.py

@@ -2,7 +2,7 @@
 
 pkgname=orinos-branding
 pkgver=0.4.0
-pkgrel=2
+pkgrel=3
 pkgdesc="OrinOs identity and customized Fish shell defaults"
 arch=('any')
 license=('GPL-3.0-only')

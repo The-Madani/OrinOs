@@ -12,7 +12,7 @@ bootmodes=('bios.syslinux'
            'uefi.grub')
 pacman_conf="pacman.conf"
 airootfs_image_type="erofs"
-airootfs_image_tool_options=('-zlzma,109' -E 'ztailpacking')
+airootfs_image_tool_options=('-zlzma,6' --workers=2 -E 'ztailpacking')
 file_permissions=(
   ["/etc/shadow"]="0:0:400"
   # mkarchiso does not preserve exec bits when copying airootfs; scripts

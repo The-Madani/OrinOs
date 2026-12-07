@@ -38,6 +38,9 @@ class ArchinstallContract(unittest.TestCase):
         old_log = logger.directory
         logger.path = self.root
         self.addCleanup(setattr, logger, 'path', old_log)
+        mappings = patch.object(backend, 'check_encryption_mappings')
+        mappings.start()
+        self.addCleanup(mappings.stop)
 
     def layout(self, sector, *, wipe=True, existing=None):
         size = SectorSize(sector, backend.Unit.B)
@@ -74,6 +77,16 @@ class ArchinstallContract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'overlap'):
             backend.build_disk_layout(plan)
 
+    def test_tiny_root_or_oversized_swap_is_rejected_before_formatting(self):
+        for swap_size in (0, 32768):
+            with self.subTest(swap_size=swap_size):
+                plan, _ = self.layout(512)
+                if not swap_size:
+                    plan['partitions'][1]['size_mib'] = 4096
+                plan.update(swap='swapfile', swap_size_mib=swap_size)
+                with self.assertRaisesRegex(ValueError, 'Root partition needs'):
+                    backend.build_disk_layout(plan)
+
     def test_real_base_install_sets_keymap_before_packages_and_initramfs(self):
         for desktop in ('de', 'gb', 'ir'):
             with self.subTest(desktop=desktop):
@@ -104,8 +117,10 @@ class ArchinstallContract(unittest.TestCase):
                     kb_layout=backend.CONSOLE_KEYMAPS[desktop],
                     sys_lang='en_US.UTF-8', sys_enc='UTF-8')
                 with patch.object(library, 'PacmanConfig'), patch.object(library, 'plugins', {}):
-                    installation.minimal_installation(
+                    backend.run_minimal_installation(
+                        installation,
                         hostname='orinos-test', locale_config=config)
+                installation.set_keyboard_language.assert_not_called()
                 installation.mkinitcpio.assert_called_once_with(['-P'])
 
 

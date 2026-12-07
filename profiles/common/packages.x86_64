@@ -18,8 +18,7 @@ networkmanager
 open-vm-tools
 openssh
 orinos-branding
-orinos-installer
-pyside6
+orinos-system
 pv
 qemu-guest-agent
 reflector

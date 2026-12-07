@@ -57,9 +57,18 @@ class DesktopIdentity(unittest.TestCase):
         kitty = (DESKTOP / 'kitty.conf').read_text()
         self.assertIn('background #11161c', kitty)
         self.assertIn('selection_background #00b4aa', kitty)
+        self.assertIn('copy_on_select yes', kitty)
+        self.assertIn('dynamic_background_opacity yes', kitty)
+        self.assertIn('map ctrl+shift+q close_tab', kitty)
         config.read(DESKTOP / 'kdeglobals')
         self.assertEqual(config['General']['ColorScheme'], 'OrinOsDark')
         self.assertEqual(config['General']['TerminalApplication'], 'kitty')
+
+    def test_pacman_uses_color_and_candy_progress(self):
+        config = (ROOT / 'profiles/common/pacman.conf').read_text()
+        options = config.split('[options]', 1)[1].split('\n[', 1)[0]
+        self.assertRegex(options, r'(?m)^Color\s*$')
+        self.assertRegex(options, r'(?m)^ILoveCandy\s*$')
 
     def apply_fixture(self):
         tools = self.root / 'bin'

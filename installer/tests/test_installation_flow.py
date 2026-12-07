@@ -46,12 +46,15 @@ class InstallationFlow(unittest.TestCase):
                                         ['install.py', 'synthetic-plan.json']))
         stack.enter_context(patch.object(backend, 'INSTALL_LOCK_PATH',
                                         self.root / 'installer.lock', create=True))
+        stack.enter_context(patch.object(backend, 'preserve_live_pacman_config'))
         state = {}
         for name, result in (
-                ('load_plan', self.load_plan()), ('preflight', 'uefi'),
+                ('load_plan', dict(self.load_plan(), _repository_trust=object())), ('preflight', 'uefi'),
+                ('install_pacman_trust', None),
                 ('load_installation_library', None),
                 ('check_not_busy', None),
-                ('build_disk_layout', object()), ('FilesystemHandler', MagicMock()),
+                ('build_disk_layout', SimpleNamespace(device_modifications=[], disk_encryption=None)),
+                ('FilesystemHandler', MagicMock()),
                 ('MirrorListHandler', object()), ('create_mirror_config', object()),
                 ('_install', None), ('unmount_all', None)):
             state[name] = stack.enter_context(
@@ -132,6 +135,107 @@ class InstallationFlow(unittest.TestCase):
                 raise RuntimeError('fixture')
         self.assertEqual(config.read_text(), original)
 
+    def test_mirror_setup_replaces_copied_snapshot_sections_on_each_call(self):
+        config = self.root / 'etc/pacman.conf'
+        config.parent.mkdir()
+        config.write_text('[options]\nColor\n[orinos]\nServer = file:///old\n'
+                          '[core]\nServer = https://arch.example/core\n'
+                          '[orinos]\nServer = file:///duplicate\n')
+        installation = MagicMock(target=self.root)
+
+        def append_repository(*args, **kwargs):
+            with config.open('a') as stream:
+                stream.write('\n[orinos]\nServer = file:///current\n')
+
+        installation.set_mirrors.side_effect = append_repository
+        for _ in range(2):
+            backend.set_install_mirrors(installation, object(), object(), on_target=True)
+            self.assertEqual(config.read_text().count('[orinos]'), 1)
+            self.assertIn('[core]\nServer = https://arch.example/core', config.read_text())
+            self.assertIn('[options]\nColor', config.read_text())
+            self.assertNotIn('file:///old', config.read_text())
+
+    def test_failed_config_restore_preserves_backup_and_original_install_error(self):
+        config = self.root / 'pacman.conf'
+        original = '[options]\n[core]\nServer = https://arch.example/core\n'
+        config.write_text(original)
+        with patch.object(backend.os, 'replace', side_effect=OSError('fixture restore failure')):
+            with redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaisesRegex(RuntimeError, 'original package failure'):
+                    with backend.preserve_live_pacman_config(True, config):
+                        config.write_text('[orinos]\nServer = file:///offline\n')
+                        raise RuntimeError('original package failure')
+            self.assertIn('Original configuration is preserved at', errors.getvalue())
+        backups = list(self.root.glob('.orinos-pacman-*'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(), original)
+
+    def test_success_path_cannot_hide_a_config_restore_failure(self):
+        config = self.root / 'pacman.conf'
+        config.write_text('[options]\n')
+        with patch.object(backend.os, 'replace', side_effect=OSError('fixture restore failure')):
+            with self.assertRaisesRegex(RuntimeError, 'Cannot restore'):
+                with backend.preserve_live_pacman_config(True, config):
+                    pass
+
+    def test_initramfs_failure_stops_base_setup_and_restores_library_methods(self):
+        installation = MagicMock()
+        keyboard, mkinitcpio = (installation.set_keyboard_language,
+                               installation.mkinitcpio)
+        mkinitcpio.return_value = False
+
+        def base_setup(**kwargs):
+            installation.mkinitcpio(['-P'])
+            self.fail('archinstall continued after an initramfs failure')
+
+        installation.minimal_installation.side_effect = base_setup
+        with self.assertRaisesRegex(RuntimeError, 'Failed to generate initramfs'):
+            backend.run_minimal_installation(installation)
+        self.assertIs(installation.set_keyboard_language, keyboard)
+        self.assertIs(installation.mkinitcpio, mkinitcpio)
+        mkinitcpio.assert_called_once_with(['-P'])
+
+    def test_successful_base_setup_does_not_boot_a_keymap_machine(self):
+        installation = MagicMock()
+        keyboard, mkinitcpio = (installation.set_keyboard_language,
+                               installation.mkinitcpio)
+        mkinitcpio.return_value = True
+
+        def base_setup(**kwargs):
+            installation.set_keyboard_language('de')
+            installation.mkinitcpio(['-P'])
+
+        installation.minimal_installation.side_effect = base_setup
+        backend.run_minimal_installation(installation)
+        keyboard.assert_not_called()
+        self.assertIs(installation.set_keyboard_language, keyboard)
+        self.assertIs(installation.mkinitcpio, mkinitcpio)
+
+    def test_missing_or_empty_base_images_stop_before_further_setup(self):
+        boot = self.root / 'boot'
+        boot.mkdir()
+        plan = self.load_plan()
+        for filename in ('vmlinuz-linux', 'initramfs-linux.img'):
+            for image in ('vmlinuz-linux', 'initramfs-linux.img'):
+                (boot / image).write_bytes(b'fixture image')
+            installation = MagicMock(target=self.root)
+            factory = MagicMock()
+            factory.return_value.__enter__.return_value = installation
+            factory.return_value.__exit__.return_value = False
+            for missing in (True, False):
+                path = boot / filename
+                path.unlink(missing_ok=True)
+                if not missing:
+                    path.touch()
+                with self.subTest(filename=filename, missing=missing), \
+                        patch.object(backend, 'Installer', factory), \
+                        patch.object(backend, 'set_install_mirrors'), \
+                        self.assertRaisesRegex(RuntimeError, f'no usable {filename}'):
+                    backend._install(plan, object(), object(), object(),
+                                     plan['repo_url'], self.root, 'uefi')
+                installation.add_additional_packages.assert_not_called()
+                installation.add_bootloader.assert_not_called()
+
     def test_offline_archives_are_copied_to_the_mounted_target(self):
         class StopAfterRepositoryCopy(Exception):
             pass
@@ -168,6 +272,8 @@ class InstallationFlow(unittest.TestCase):
                          b'synthetic archive')
         self.assertIn(f'Server = {repository.as_uri()}\n', live_config.read_text())
         self.assertFalse((target / 'orinos-offline').exists())
+        installation.set_keyboard_language.assert_not_called()
+        self.assertTrue(factory.call_args.kwargs['silent'])
 
     def test_cleanup_failure_cannot_report_success(self):
         state = self.main_context()
@@ -197,7 +303,7 @@ class InstallationFlow(unittest.TestCase):
         state['_install'].side_effect = RuntimeError('synthetic package failure')
         with self.assertRaises(RuntimeError):
             backend.main()
-        state['unmount_all'].assert_called_once_with(Path('/mnt'))
+        state['unmount_all'].assert_called_once_with(Path('/mnt'), strict=True)
 
     def test_preflight_refusal_does_not_unmount_other_work(self):
         state = self.main_context()
@@ -214,7 +320,7 @@ class InstallationFlow(unittest.TestCase):
                 state['FilesystemHandler'].return_value.perform_filesystem_operations.side_effect = error
                 with self.assertRaises(type(error)):
                     backend.main()
-                state['unmount_all'].assert_called_once_with(Path('/mnt'))
+                state['unmount_all'].assert_called_once_with(Path('/mnt'), strict=True)
                 state['_install'].assert_not_called()
 
     def test_a_second_main_never_runs_preflight_or_cleanup(self):
@@ -335,6 +441,7 @@ class InstallationFlow(unittest.TestCase):
                         {'disk_label': {'unexpected': 'object'}},
                         {'disk_label': 'label\nnext-line'},
                         {'desktop': []},
+                        {'swap': 'partition', 'swap_size_mib': 4096},
                         {'full_name': 'Name\x00Surname'},
                         {'timezone': 'Nowhere/Unknown'}):
             with self.subTest(changes=list(changes)), self.assertRaises(ValueError):
@@ -392,6 +499,85 @@ class InstallationFlow(unittest.TestCase):
             with self.assertRaises(backend.PreflightError):
                 backend.check_not_busy('/dev/test-a')
 
+    def test_cleanup_deactivates_only_swap_from_the_selected_layout(self):
+        partition = SimpleNamespace(fs_type='linux-swap', dev_path=Path('/dev/test-a3'))
+        config = SimpleNamespace(device_modifications=[SimpleNamespace(partitions=[partition])],
+                                 disk_encryption=None)
+        commands = []
+
+        def run(command):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0,
+                                               '/dev/test-a3\n/dev/unrelated-swap\n', '')
+
+        with patch.object(backend, 'run', side_effect=run):
+            backend.release_target_devices(config)
+        self.assertEqual([command for command in commands if command[0] == 'swapoff'],
+                         [['swapoff', '/dev/test-a3']])
+
+    def test_cleanup_attempts_device_release_even_if_unmounting_fails(self):
+        with patch.object(backend, 'unmount_all', side_effect=RuntimeError('busy')), \
+                patch.object(backend, 'release_target_devices') as release:
+            with self.assertRaisesRegex(RuntimeError, 'busy'):
+                backend.cleanup_installation(self.root, object(), strict=True)
+            release.assert_called_once()
+
+    def test_cleanup_closes_only_a_mapper_with_matching_backing_device(self):
+        partition = SimpleNamespace(dev_path=Path('/dev/test-a2'), mapper_name='root')
+        config = SimpleNamespace(device_modifications=[],
+                                 disk_encryption=SimpleNamespace(partitions=[partition]))
+        with patch.object(Path, 'exists', return_value=True), \
+                patch.object(backend, 'mapper_backing_devices', return_value={'unrelated2'}), \
+                patch.object(backend, 'run') as run:
+            with self.assertRaisesRegex(RuntimeError, 'belongs to another device'):
+                backend.release_target_devices(config)
+            run.assert_not_called()
+        with patch.object(Path, 'exists', return_value=True), \
+                patch.object(backend, 'mapper_backing_devices', return_value={'test-a2'}), \
+                patch.object(backend, 'run', return_value=SimpleNamespace(returncode=0)) as run:
+            backend.release_target_devices(config)
+            run.assert_called_once_with(['cryptsetup', 'close', '/dev/mapper/root'])
+
+    def test_existing_mapper_name_is_refused_before_encryption(self):
+        with patch.object(Path, 'exists', return_value=True):
+            with self.assertRaisesRegex(ValueError, 'already in use'):
+                backend.check_encryption_mappings([SimpleNamespace(mapper_name='root')])
+
+    def test_reused_root_fstab_replaces_managed_mounts_and_old_swap(self):
+        etc = self.root / 'etc'
+        etc.mkdir()
+        fstab = etc / 'fstab'
+        original = ('# Keep this comment\nUUID=old-root / ext4 defaults 0 1\n'
+                    'UUID=old-boot /boot vfat defaults 0 2\n'
+                    'UUID=data /data ext4 defaults 0 2\n'
+                    '/old-swap none swap defaults 0 0\n')
+        fstab.write_text(original)
+        parts = [SimpleNamespace(mountpoint=Path('/')), SimpleNamespace(mountpoint=Path('/boot'))]
+        config = SimpleNamespace(device_modifications=[SimpleNamespace(partitions=parts)])
+        backend.prepare_target_fstab(self.root, config)
+        kept = fstab.read_text()
+        self.assertIn('UUID=data /data', kept)
+        self.assertIn('# Keep this comment', kept)
+        self.assertNotIn('old-root', kept)
+        self.assertNotIn('old-boot', kept)
+        self.assertNotIn('/old-swap', kept)
+        backup = next(etc.glob('fstab.orinos-backup-*'))
+        self.assertEqual(backup.read_text(), original)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+
+    def test_swap_partition_is_recorded_even_when_genfstab_filters_it_out(self):
+        (self.root / 'etc').mkdir()
+        fstab = self.root / 'etc/fstab'
+        fstab.write_text('UUID=root / ext4 defaults 0 1\n')
+        partition = SimpleNamespace(fs_type='linux-swap', dev_path=Path('/dev/test-a3'))
+        config = SimpleNamespace(device_modifications=[SimpleNamespace(partitions=[partition])])
+        with patch.object(backend, 'run', return_value=SimpleNamespace(
+                returncode=0, stdout='11111111-2222-3333-4444-555555555555\n')) as run:
+            backend.write_target_swap(self.root, {'swap': 'partition'}, config)
+        self.assertIn('UUID=11111111-2222-3333-4444-555555555555 none swap defaults 0 0',
+                      fstab.read_text())
+        run.assert_called_once_with(['blkid', '-s', 'UUID', '-o', 'value', '/dev/test-a3'])
+
     def test_verification_rejects_empty_or_directory_boot_files(self):
         for directory in ('boot/EFI/GRUB', 'boot/grub/x86_64-efi', 'etc',
                           'home/orinos_audit_qa'):
@@ -417,6 +603,10 @@ class InstallationFlow(unittest.TestCase):
                     if directory:
                         path.rmdir()
                     path.write_bytes(b'synthetic-artifact')
+        with (self.root / 'etc/fstab').open('a') as stream:
+            stream.write('UUID=old-root / ext4 defaults 0 1\n')
+        with self.assertRaisesRegex(RuntimeError, 'duplicate / entries'):
+            backend.verify_install(plan, self.root, 'uefi')
 
     def test_selected_console_keymap_is_set_before_initramfs_generation(self):
         class StopBeforeBaseInstall(Exception):
@@ -429,6 +619,7 @@ class InstallationFlow(unittest.TestCase):
         factory.return_value.__enter__.return_value = installation
         factory.return_value.__exit__.return_value = False
         with patch.object(backend, 'Installer', factory), \
+                patch.object(backend, 'set_install_mirrors'), \
                 self.assertRaises(StopBeforeBaseInstall):
             backend._install(plan, object(), object(), object(),
                              plan['repo_url'], self.root, 'uefi')

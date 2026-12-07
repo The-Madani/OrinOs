@@ -2,19 +2,21 @@
 
 pkgname=orinos-installer
 pkgver=0.1.0
-pkgrel=26
+pkgrel=28
 pkgdesc="OrinOs graphical installer (PySide6 frontend over archinstall)"
 arch=('any')
 license=('GPL-3.0-only')
-depends=('python' 'pyside6' 'archinstall' 'polkit')
+depends=('python' 'pyside6' 'archinstall' 'polkit' 'gnupg')
 source=("orinos-installer"
         "orinos-installer-root"
         "orinos_installer.py"
         "install.py"
         "offline_repo.py"
+        "repository_trust.py"
+        "privacy.py"
         "orinos-installer.desktop"
         "orinos-installer-admin.rules")
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 package() {
     install -Dm755 "${srcdir}/orinos-installer" \
@@ -27,6 +29,10 @@ package() {
         "${pkgdir}/usr/lib/orinos-installer/install.py"
     install -Dm644 "${srcdir}/offline_repo.py" \
         "${pkgdir}/usr/lib/orinos-installer/offline_repo.py"
+    install -Dm644 "${srcdir}/repository_trust.py" \
+        "${pkgdir}/usr/lib/orinos-installer/repository_trust.py"
+    install -Dm644 "${srcdir}/privacy.py" \
+        "${pkgdir}/usr/lib/orinos-installer/privacy.py"
     install -Dm644 "${srcdir}/orinos-installer.desktop" \
         "${pkgdir}/usr/share/applications/orinos-installer.desktop"
     install -Dm644 "${srcdir}/orinos-installer-admin.rules" \

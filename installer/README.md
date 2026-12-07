@@ -12,9 +12,9 @@ onto a target disk from a JSON plan file:
 1. **Erase-disk mode** (`wipe: true`): ESP (512 MiB, `/boot`) + ext4 root,
    whole-disk wipe.
 2. **Dual-boot mode** (`wipe: false`): the disk is NOT wiped. Existing
-   partitions assigned to OrinOs (`/boot`, `/`) keep their data and are
-   only written into the target's fstab; new partitions are carved out of
-   free space. Windows/other partitions are never touched.
+    partitions assigned to OrinOs (`/boot`, `/`) are reused without formatting;
+    installation changes files on those partitions. New partitions are carved
+    out of free space. Unassigned partitions are left alone.
 3. `[orinos]` custom repository via `MirrorConfiguration` /
    `CustomRepository` — from the repo embedded in the live ISO
    (`file:///orinos-repo`, copied into the target) or an HTTP test URL.
@@ -53,6 +53,12 @@ A dedicated unencrypted swap partition is rejected in both the GUI and
 backend. Desktop keyboard layouts (XKB) are mapped separately to Linux
 console keymaps; layouts with no console equivalent use US on the console.
 
+The root partition needs 20 GiB plus the selected swapfile size, with a separate
+ESP of at least 512 MiB. Undersized layouts are rejected before formatting.
+Existing root filesystems keep unrelated fstab entries; entries for the newly
+assigned mountpoints and old swap are replaced, with a private backup at
+`/etc/fstab.orinos-backup-*`. Swap partitions are recorded explicitly by UUID.
+
 ### Installation safety
 
 A process lock serializes installers sharing `/mnt` and the live package
@@ -67,9 +73,35 @@ The selected console keymap is passed into the base installation before its
 initramfs is generated. Target filesystems are unmounted after success as well
 as failure and interruption. Cleanup failure prevents a success result;
 failure-path cleanup preserves the original error and prints a warning.
+Cleanup also deactivates target swap and closes the target's encryption
+mapping after checking its backing device. Unrelated swap and mappings are
+left alone. Occupied encryption names stop installation before disk changes;
+repeated cancellation cannot interrupt cleanup with another SIGTERM.
 The graphical network check runs in a background thread, with a pending state
 and retry control. See [testing](../docs/TESTING.md) for local regressions and
 the separate VM procedure.
+
+Keyboard settings are written directly into the target's console and X11
+configuration. Base installation bypasses archinstall's temporary systemd
+machine used by its keyboard setter, which stalled the live installer at the
+base-system stage. Offline progress text describes the local repository, and
+the cancel confirmation offers “Cancel installation” and “Keep installing”.
+
+Failure to generate initramfs aborts the base installation immediately. Kernel
+and initramfs files must be nonempty before subsequent setup, and final boot
+artifacts are checked again before unmounting. Package failures are reported
+without waiting for terminal input. Both installation modes restore the live
+pacman configuration; repository setup replaces prior `[orinos]` sections so
+retries and archinstall's copied config cannot duplicate them.
+The live configuration backup is allocated before installation, so restoring it
+does not need a new copy when the live overlay is full. If restoration fails,
+the original stays at the reported `.orinos-pacman-*` path; an existing install
+failure remains the primary error, and success is refused otherwise.
+
+Offline preflight validates the manifest's structure and unique package
+records, checks the database and its `orinos.db` alias against the same digest,
+and verifies every resolved archive. Filesystem, microcode and bootloader
+packages selected by archinstall are included in the offline checks.
 
 ### Optional future OrinOs updates
 
@@ -86,10 +118,16 @@ direct launches, but is intentionally not forwarded by the privileged
 launcher. No URL or hosting account is created automatically. Public free
 hosting can be used; a paid server is not necessary.
 
-The current repository uses `SigLevel = Optional TrustedOnly`: signatures,
-when present, must be trusted, but unsigned packages are still accepted.
-Required signing and key distribution are not yet implemented; do not treat
-this as a fully signed update infrastructure.
+The embedded local snapshot can accept unsigned packages. HTTPS OrinOs updates
+require a public key and full fingerprint provisioned in
+`/etc/orinos/repository-key.asc` and `repository-key.fingerprint`. Online
+preflight authenticates the database before disk writes; the target requires
+trusted package and database signatures. Offline installs can provision that
+pinned future channel without contacting it. No remote key is trusted on its
+own. See [UPDATES.md](../docs/UPDATES.md) for staging, enrollment and key recovery.
+
+Release preparation is documented in [RELEASING.md](../docs/RELEASING.md).
+Final VM validation is deferred until the candidate ISO is built.
 
 ## Graphical frontend
 

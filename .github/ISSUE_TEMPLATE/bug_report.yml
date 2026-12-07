@@ -1,0 +1,42 @@
+name: Bug report
+description: Report an OrinOs live environment or installation problem
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Include the exact ISO and the steps needed to reproduce the problem.
+        Remove passwords and personal data from logs. Do not attach installer
+        plan JSON files: they contain account credentials.
+  - type: input
+    id: version
+    attributes:
+      label: ISO version and variant
+      placeholder: orinos-desktop-2026.12-rc1-x86_64.iso
+    validations:
+      required: true
+  - type: input
+    id: checksum
+    attributes:
+      label: ISO SHA-256
+      description: Use the checksum of the reconstructed ISO, not a download part.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware or VM configuration
+      description: CPU, RAM, firmware (UEFI/BIOS), storage and graphics.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps and expected result
+      description: Include online/offline mode and disk-layout choices for installation problems.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result and log
+      description: Paste a redacted log or attach a screenshot of the error.
+    validations:
+      required: true

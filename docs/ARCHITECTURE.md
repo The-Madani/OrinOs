@@ -16,6 +16,19 @@ remain separate integration work.
 
 The architectural decisions and historical phase notes follow.
 
+Release preparation now includes `.github/workflows/checks.yml` (syntax and
+package-source checks, opt-in regressions) and `scripts/prepare-release.py`
+(split ISO assets, checksums and a download manifest). See
+[RELEASING.md](RELEASING.md) for the current publication sequence. Hosted
+OrinOs hosting and real key provisioning remain operator work. Signed repository
+staging, mandatory remote signatures and pinned trust are implemented; offline
+installs can provision a pinned future channel without contacting it. The
+`orinos-system` package supplies full upgrades, private local diagnostics and
+read-only recovery inspection. No automatic snapshot rollback is claimed.
+See [QUALITY.md](QUALITY.md), [UPDATES.md](UPDATES.md), [RECOVERY.md](RECOVERY.md)
+and [PRIVACY.md](PRIVACY.md). These notes supersede historical online-only and
+optional-signing descriptions below. Final installation validation comes last.
+
 Status: Phase 6 PoC passed (installer backend verified end-to-end in a VM).
 Phase 7 (automated testing) is in progress: the local regression suite is
 available; automated boot and installation coverage remains pending. The

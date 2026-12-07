@@ -56,6 +56,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 # Available next to this file both in the package and the source checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from offline_repo import OFFLINE_REPO, pacman_config, verify_repository
+from repository_trust import (SIGNED_POLICY, install_pacman_trust, load_trust,
+                              verify_remote_database)
 
 INSTALL_LOCK_PATH = Path('/run/orinos-installer.lock')
 _library_loaded = False
@@ -156,6 +158,7 @@ BASE_PACKAGES = [
     # Wallpaper + colour scheme. Installed in the base set so it lands in
     # every installation, not only the full-desktop variant.
     'orinos-desktop',
+    'orinos-system',
 ]
 
 # Packages that must exist before archinstall runs mkinitcpio.
@@ -167,6 +170,13 @@ BASE_PACKAGES = [
 # the base package set handed to the Installer constructor instead.
 PRE_INITRAMFS_PACKAGES = [
     'cryptsetup',
+]
+
+# archinstall adds these for filesystem, CPU and bootloader choices. Check the
+# whole set offline, including filesystems discovered on existing partitions.
+LIBRARY_PACKAGES = [
+    'kbd', 'btrfs-progs', 'dosfstools', 'xfsprogs', 'f2fs-tools',
+    'amd-ucode', 'intel-ucode', 'refind',
 ]
 
 DESKTOP_PACKAGES = {
@@ -344,6 +354,9 @@ def _validate_plan(plan: dict) -> None:
     swap_mib = plan.get('swap_size_mib', 0)
     if type(swap_mib) is not int or swap_mib < 0:
         raise ValueError('swap_size_mib must be a non-negative integer')
+    if plan['swap'] == 'partition' and not any(
+            entry.get('fs') == 'linux-swap' for entry in partitions):
+        raise ValueError('Partition swap requires a swap partition in the layout')
     enc = plan.get('encryption')
     if enc is not None and (not isinstance(enc, dict) or
                            not isinstance(enc.get('password'), str) or
@@ -405,17 +418,25 @@ def configure_update_repo(target: Path, url: str) -> None:
     """Replace, rather than append, the target's snapshot repository."""
     validate_update_repo_url(url)
     config = target / 'etc/pacman.conf'
+    text = pacman_config_without_orinos(config.read_text())
+    config.write_text(text.rstrip() + '\n\n[orinos]\n'
+                      f'SigLevel = {SIGNED_POLICY}\n'
+                      f'Server = {url.rstrip("/")}\n')
+    settings = target / 'etc/orinos'
+    settings.mkdir(parents=True, exist_ok=True)
+    (settings / 'update-repo-url').write_text(url.rstrip('/') + '\n')
+
+
+def pacman_config_without_orinos(text: str) -> str:
+    """Remove all prior snapshot sections before configuring one repository."""
     kept, in_orinos = [], False
-    for line in config.read_text().splitlines(keepends=True):
+    for line in text.splitlines(keepends=True):
         section = re.fullmatch(r'\s*\[([^]]+)\]\s*(?:#.*)?', line.rstrip('\n'))
         if section:
             in_orinos = section[1] == 'orinos'
         if not in_orinos:
             kept.append(line)
-    text = ''.join(kept)
-    config.write_text(text.rstrip() + '\n\n[orinos]\n'
-                      'SigLevel = Optional TrustedOnly\n'
-                      f'Server = {url.rstrip("/")}\n')
+    return ''.join(kept)
 
 
 def configure_grub_identity(target: Path, *, dual_boot: bool) -> None:
@@ -455,11 +476,20 @@ def _build_encryption(plan: dict, modification: DeviceModification
     if not to_encrypt:
         raise ValueError('encryption requested but the plan has no / '
                          'partition to encrypt')
+    check_encryption_mappings(to_encrypt)
     return DiskEncryption(
         encryption_type=EncryptionType.LUKS,
         encryption_password=Password(plaintext=spec['password']),
         partitions=to_encrypt,
     )
+
+
+def check_encryption_mappings(partitions):
+    for partition in partitions:
+        mapper = Path('/dev/mapper') / partition.mapper_name
+        if mapper.exists() or mapper.is_symlink():
+            raise ValueError(f'Encryption mapping {mapper} is already in use. '
+                             'Close it before starting a new installation.')
 
 
 def validate_partition_ranges(ranges, minimum, maximum):
@@ -567,6 +597,13 @@ def build_disk_layout(plan: dict) -> DiskLayoutConfiguration:
 
     validate_partition_ranges(
         ranges, Size(0, Unit.MiB, sector_size), usable_end)
+    root = next((part for part in modification.partitions
+                 if part.mountpoint == Path('/')), None)
+    swap_mib = plan.get('swap_size_mib', 0) if plan.get('swap') == 'swapfile' else 0
+    required_mib = 20 * 1024 + swap_mib
+    if root is None or root.length < Size(required_mib, Unit.MiB, sector_size):
+        raise ValueError(f'Root partition needs at least {required_mib} MiB '
+                         '(20 GiB for OrinOs plus the selected swapfile).')
     return DiskLayoutConfiguration(
         config_type=DiskLayoutType.Default,
         device_modifications=[modification],
@@ -585,7 +622,8 @@ def create_mirror_config(orinos_repo_url: str) -> MirrorConfiguration:
         CustomRepository(
             name='orinos',
             url=orinos_repo_url,
-            sign_check=SignCheck.Optional,
+            sign_check=(SignCheck.Required if orinos_repo_url.startswith('https://')
+                        else SignCheck.Optional),
             sign_option=SignOption.TrustedOnly,
         ),
     ]
@@ -628,40 +666,43 @@ def installation_lock():
 
 @contextmanager
 def preserve_live_pacman_config(enabled: bool, path=Path('/etc/pacman.conf')):
-    """Restore the live pacman configuration even if offline setup fails."""
+    """Reserve a restoration copy before disk writes or live-overlay exhaustion."""
     if not enabled:
         yield None
         return
     path = Path(path)
+    temporary = None
     try:
         original = path.read_text()
         mode = stat.S_IMODE(path.stat().st_mode)
+        fd, temporary = tempfile.mkstemp(prefix='.orinos-pacman-', dir=path.parent)
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(original)
+        os.chmod(temporary, mode)
     except OSError as exc:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
         raise PreflightError(f'Cannot preserve the live pacman configuration: {exc}') from exc
+    failed = False
     try:
         yield original
+    except BaseException:
+        failed = True
+        raise
     finally:
-        fd, temporary = tempfile.mkstemp(prefix='.orinos-pacman-', dir=path.parent)
         try:
-            with os.fdopen(fd, 'w') as stream:
-                stream.write(original)
-            os.chmod(temporary, mode)
             os.replace(temporary, path)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+        except OSError as exc:
+            message = (f'Cannot restore the live pacman configuration: {exc}. '
+                       f'Original configuration is preserved at {temporary}')
+            if not failed:
+                raise RuntimeError(message) from exc
+            print(f'WARNING: {message}', file=sys.stderr)
 
 
 def target_pacman_config(original: str, repo_url: str) -> str:
     """Restore normal Arch repositories and retain the selected local snapshot."""
-    kept = []
-    in_orinos = False
-    for line in original.splitlines():
-        section = re.fullmatch(r'\s*\[([^]]+)\]\s*(?:#.*)?', line)
-        if section:
-            in_orinos = section[1] == 'orinos'
-        if not in_orinos:
-            kept.append(line)
-    return ('\n'.join(kept).rstrip() + '\n\n[orinos]\n'
+    return (pacman_config_without_orinos(original).rstrip() + '\n\n[orinos]\n'
             'SigLevel = Optional\n'
             f'Server = {repo_url.rstrip("/")}\n')
 
@@ -756,6 +797,7 @@ def installation_packages(plan: dict) -> list[str]:
     """Packages the live resolver must find for this selected installation."""
     packages = ['base', 'sudo', 'linux-firmware', 'mkinitcpio', 'linux']
     packages.extend(BASE_PACKAGES)
+    packages.extend(LIBRARY_PACKAGES)
     packages.extend(desktop_packages(plan.get('desktop', 'full')))
     if plan.get('encryption'):
         packages.extend(PRE_INITRAMFS_PACKAGES)
@@ -794,10 +836,15 @@ def preflight(plan: dict, mountpoint: Path) -> str:
     install_mode = plan.get('install_mode', 'online')
     repo_urls = [plan['repo_url']]
     if plan.get('target_repo_url'):
-        if install_mode == 'offline':
-            raise PreflightError(
-                'Offline installation cannot configure an HTTPS update repository.')
         repo_urls.append(plan['target_repo_url'])
+    plan['_repository_trust'] = None
+    signed_urls = {url for url in repo_urls if url.startswith('https://')}
+    if signed_urls:
+        try:
+            trust = load_trust()
+            plan['_repository_trust'] = trust
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise PreflightError(f'Cannot establish trusted OrinOs updates: {exc}') from exc
 
     # Local repositories are checked first. The offline archive repository is
     # separate from the OrinOs snapshot and must resolve every package chosen
@@ -836,6 +883,12 @@ def preflight(plan: dict, mountpoint: Path) -> str:
                 url = url.rstrip('/') + '/orinos.db'
                 if not repository_available(url):
                     raise PreflightError(f'Repository is unavailable: {url}')
+        if signed_urls:
+            try:
+                for url in sorted(signed_urls):
+                    verify_remote_database(url, plan['_repository_trust'])
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                raise PreflightError(f'Cannot authenticate the OrinOs repository: {exc}') from exc
 
     print(f'Pre-flight checks passed (firmware: {mode}, '
           f'target: {disk}, mountpoint: {mountpoint}).')
@@ -861,8 +914,115 @@ def unmount_all(mountpoint: Path, *, strict: bool = False) -> None:
         print(f'WARNING: target cleanup failed: {exc}', file=sys.stderr)
 
 
+def mapper_backing_devices(mapper: Path) -> set[str]:
+    """Read kernel ownership instead of trusting a mapper's reusable name."""
+    device = mapper.resolve(strict=True)
+    return {entry.name for entry in
+            (Path('/sys/class/block') / device.name / 'slaves').iterdir()}
+
+
+def release_target_devices(disk_config) -> None:
+    """Release only swap and encrypted devices belonging to this layout."""
+    swaps = [part.dev_path for modification in disk_config.device_modifications
+             for part in modification.partitions
+             if str(part.fs_type) == 'linux-swap' and part.dev_path]
+    if swaps:
+        active = run(['swapon', '--show', '--noheadings', '--raw', '--output', 'NAME'])
+        if active.returncode:
+            raise RuntimeError(f'Cannot inspect active swap: {active.stderr.strip()}')
+        active_devices = {Path(line).resolve() for line in active.stdout.splitlines()
+                          if line.strip()}
+        for device in swaps:
+            if Path(device).resolve() in active_devices:
+                result = run(['swapoff', str(device)])
+                if result.returncode:
+                    raise RuntimeError(f'Cannot deactivate target swap {device}: '
+                                       f'{result.stderr.strip()}')
+
+    encryption = disk_config.disk_encryption
+    if not encryption:
+        return
+    for partition in encryption.partitions:
+        if not partition.dev_path or not partition.mapper_name:
+            continue
+        mapper = Path('/dev/mapper') / partition.mapper_name
+        if not mapper.exists() and not mapper.is_symlink():
+            continue
+        expected = Path(partition.dev_path).resolve().name
+        if mapper_backing_devices(mapper) != {expected}:
+            raise RuntimeError(f'Refusing to close {mapper}: it belongs to another device')
+        result = run(['cryptsetup', 'close', str(mapper)])
+        if result.returncode:
+            raise RuntimeError(f'Cannot close target encryption mapping {mapper}: '
+                               f'{result.stderr.strip()}')
+
+
+def cleanup_installation(mountpoint: Path, disk_config, *, strict=False) -> None:
+    """Attempt every cleanup step without replacing an installation failure."""
+    problems = []
+    for action in (lambda: unmount_all(mountpoint, strict=True),
+                   lambda: release_target_devices(disk_config)):
+        try:
+            action()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            problems.append(str(exc))
+    if problems:
+        message = 'Target cleanup failed: ' + '; '.join(problems)
+        if strict:
+            raise RuntimeError(message)
+        print(f'WARNING: {message}', file=sys.stderr)
+
+
+def prepare_target_fstab(target: Path, disk_config) -> None:
+    """Replace this installation's mount entries while preserving other mounts."""
+    path = target / 'etc/fstab'
+    if not path.resolve().is_relative_to(target.resolve()):
+        raise RuntimeError('Target fstab resolves outside the installation root')
+    original = path.read_text() if path.is_file() else ''
+    managed = {str(part.mountpoint) for modification in disk_config.device_modifications
+               for part in modification.partitions if part.mountpoint}
+    kept = []
+    for line in original.splitlines(keepends=True):
+        fields = line.split()
+        if not fields or fields[0].startswith('#'):
+            kept.append(line)
+        elif (len(fields) < 2 or fields[1] not in managed) and (
+                len(fields) < 3 or fields[2] != 'swap'):
+            kept.append(line)
+    text = ''.join(kept)
+    if text != original:
+        fd, backup = tempfile.mkstemp(prefix='fstab.orinos-backup-', dir=path.parent)
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(original)
+        print(f'Previous fstab saved to {backup}')
+    path.write_text(text.rstrip() + '\n')
+
+
+def write_target_swap(target: Path, plan, disk_config) -> None:
+    """genfstab's target prefix excludes /dev swap partitions; add them explicitly."""
+    entries = []
+    if plan.get('swap') == 'swapfile' and plan.get('swap_size_mib', 0) > 0:
+        entries.append('/swapfile none swap defaults 0 0\n')
+    for modification in disk_config.device_modifications:
+        for part in modification.partitions:
+            if str(part.fs_type) != 'linux-swap':
+                continue
+            if not part.dev_path:
+                raise RuntimeError('Swap partition has no device path after formatting')
+            result = run(['blkid', '-s', 'UUID', '-o', 'value', str(part.dev_path)])
+            uuid = result.stdout.strip()
+            if result.returncode or not re.fullmatch(r'[A-Fa-f0-9-]+', uuid):
+                raise RuntimeError(f'Cannot identify target swap partition {part.dev_path}')
+            entries.append(f'UUID={uuid} none swap defaults 0 0\n')
+    if entries:
+        with (target / 'etc/fstab').open('a') as stream:
+            stream.writelines(entries)
+
+
 def main() -> None:
     def interrupted(signum, frame):
+        # Repeated Cancel clicks must not interrupt unmounting or restoration.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
     if len(sys.argv) != 2:
@@ -900,17 +1060,24 @@ def main() -> None:
                 # Network checks and library discovery can take time. A desktop
                 # automount during that interval must still stop disk writes.
                 check_not_busy(plan['disk'])
+                if disk_config.disk_encryption:
+                    check_encryption_mappings(disk_config.disk_encryption.partitions)
             except Exception as exc:
                 raise PreflightError(str(exc)) from exc
 
-            with preserve_live_pacman_config(
-                    plan.get('install_mode') == 'offline') as original_pacman_config:
+            with preserve_live_pacman_config(True) as original_pacman_config:
+                if repo_url.startswith('https://'):
+                    try:
+                        install_pacman_trust(plan['_repository_trust'])
+                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                        raise PreflightError(f'Cannot initialize repository trust: {exc}') from exc
                 stage('partitioning')
                 if plan['wipe']:
                     print(f'WARNING: erasing {plan["disk"]} completely.')
                 else:
                     print(f'Dual-boot install on {plan["disk"]}: existing partitions '
-                          'assigned to OrinOs keep their data.')
+                          'assigned to OrinOs are reused without formatting; '
+                          'installation changes their files.')
                 try:
                     fs_handler.perform_filesystem_operations()
                     _install(plan, disk_config, mirror_list_handler, mirror_config,
@@ -918,16 +1085,45 @@ def main() -> None:
                              original_pacman_config=original_pacman_config)
                 except BaseException:
                     # Include Ctrl-C / SIGTERM, without hiding the original failure.
-                    unmount_all(mountpoint)
+                    cleanup_installation(mountpoint, disk_config)
                     raise
                 else:
                     # archinstall's context syncs logs but does not unmount the target.
-                    unmount_all(mountpoint, strict=True)
+                    cleanup_installation(mountpoint, disk_config, strict=True)
     except PreflightError as exc:
         print(f'PREFLIGHT FAILED: {exc}', file=sys.stderr)
         sys.exit(2)
     stage('done')
     print('OrinOs install finished. Check for warnings above, then reboot.')
+
+
+def run_minimal_installation(installation, **kwargs):
+    """Avoid the keymap machine and make initramfs failure fatal."""
+    keyboard_setter = installation.set_keyboard_language
+    mkinitcpio = installation.mkinitcpio
+
+    def require_initramfs(*args, **options):
+        if not mkinitcpio(*args, **options):
+            raise RuntimeError('Failed to generate initramfs; the target cannot boot. '
+                               'See the mkinitcpio errors above.')
+        return True
+
+    installation.set_keyboard_language = lambda _layout: True
+    installation.mkinitcpio = require_initramfs
+    try:
+        return installation.minimal_installation(**kwargs)
+    finally:
+        installation.set_keyboard_language = keyboard_setter
+        installation.mkinitcpio = mkinitcpio
+
+
+def set_install_mirrors(installation, handler, config, *, on_target=False):
+    # archinstall appends custom repositories, and base installation already
+    # copies the live config onto the target. Normalize both calls and retries.
+    path = ((installation.target / 'etc/pacman.conf') if on_target else
+            Path('/etc/pacman.conf'))
+    path.write_text(pacman_config_without_orinos(path.read_text()))
+    installation.set_mirrors(handler, config, on_target=on_target)
 
 
 def _install(plan, disk_config, mirror_list_handler, mirror_config,
@@ -944,8 +1140,8 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
         disk_config,
         base_packages=base_packages,
         kernels=['linux'],
+        silent=True,
     ) as installation:
-        installation.set_mirrors(mirror_list_handler, mirror_config)
         if plan.get('install_mode') == 'offline':
             repo_path = Path(unquote(urlsplit(repo_url).path)).resolve()
             Path('/etc/pacman.conf').write_text(
@@ -953,6 +1149,8 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
                 'LocalFileSigLevel = Optional\nParallelDownloads = 1\n\n'
                 '[orinos]\nSigLevel = Optional\n'
                 f'Server = file://{repo_path}\n')
+        else:
+            set_install_mirrors(installation, mirror_list_handler, mirror_config)
         stage('mounting')
         installation.mount_ordered_layout()
 
@@ -972,14 +1170,29 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
             sys_lang=plan['locale'],
             sys_enc=(plan['locale'].split('.', 1)[1].split('@')[0]
                      if '.' in plan['locale'] else 'UTF-8'))
-        installation.minimal_installation(hostname=plan['hostname'],
-                                          locale_config=locale_config)
+        # archinstall's keyboard setter boots the target in a temporary
+        # systemd-nspawn machine and waits for its login prompt. That path
+        # hangs in the live installer, where there is no system bus for
+        # `systemd-run --machine=archinstall`. The console keymap is already
+        # written by set_vconsole(); write the console and X11 settings below
+        # without booting the target.
+        run_minimal_installation(
+            installation, hostname=plan['hostname'],
+            locale_config=locale_config)
 
-        # minimal_installation() leaves the target with the stock
-        # pacman.conf; without this call [orinos] only exists on the live
-        # system and `pacman -Syu` after reboot never sees OrinOs packages.
-        installation.set_mirrors(mirror_list_handler, mirror_config,
-                                 on_target=True)
+        for name in ('vmlinuz-linux', 'initramfs-linux.img'):
+            image = installation.target / 'boot' / name
+            if not image.is_file() or image.stat().st_size == 0:
+                raise RuntimeError(f'Base installation produced no usable {name}; '
+                                   'the target cannot boot.')
+
+        if plan.get('_repository_trust'):
+            install_pacman_trust(plan['_repository_trust'], installation.target)
+
+        # The base setup can copy the live pacman.conf or leave packaged
+        # defaults. Configure one [orinos] section in either case.
+        set_install_mirrors(installation, mirror_list_handler, mirror_config,
+                            on_target=True)
 
         # Locale, timezone and keyboard layout as picked in the GUI.
         # archinstall's arch_chroot() does NOT run a shell (the command is
@@ -1053,8 +1266,6 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
                     f'count={swap_mib} status=none')
                 installation.arch_chroot('chmod 600 /swapfile')
                 installation.arch_chroot('mkswap /swapfile')
-            with open(target / 'etc/fstab', 'a') as fstab:
-                fstab.write('/swapfile none swap defaults 0 0\n')
 
         stage('packages')
         installation.add_additional_packages(
@@ -1158,7 +1369,9 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
             print(f'WARNING: could not set volume label: {r.stderr.strip()}',
                   file=sys.stderr)
 
+        prepare_target_fstab(target, disk_config)
         installation.genfstab()
+        write_target_swap(target, plan, disk_config)
         if plan.get('target_repo_url'):
             configure_update_repo(target, plan['target_repo_url'])
         elif repo_url.startswith('file://'):
@@ -1168,6 +1381,19 @@ def _install(plan, disk_config, mirror_list_handler, mirror_config,
                     target_pacman_config(original_pacman_config, repo_url))
             print('WARNING: OrinOs packages use the ISO repository snapshot. '
                   'Configure an HTTPS [orinos] repository for future updates.')
+        # pacman's packaged defaults replace the build-time configuration.
+        # Apply the terminal progress preferences after repository setup.
+        pacman_conf = target / 'etc/pacman.conf'
+        text = pacman_conf.read_text()
+        options = text.split('[options]', 1)
+        if len(options) != 2:
+            raise RuntimeError('Target pacman.conf has no [options] section')
+        section = options[1].split('\n[', 1)[0]
+        missing = [name for name in ('Color', 'ILoveCandy')
+                   if not re.search(rf'(?m)^\s*{name}\s*$', section)]
+        if missing:
+            pacman_conf.write_text(text.replace(
+                '[options]', '[options]\n' + '\n'.join(missing), 1))
         verify_install(plan, mountpoint, firmware)
 
 
@@ -1199,8 +1425,11 @@ def verify_install(plan: dict, mountpoint: Path, firmware: str) -> None:
         entries = [line.split() for line in fstab.read_text().splitlines()
                    if line.strip() and not line.lstrip().startswith('#')]
     for mp in ('/', '/boot'):
-        if not any(len(row) >= 4 and row[1] == mp for row in entries):
+        matches = [row for row in entries if len(row) >= 4 and row[1] == mp]
+        if not matches:
             problems.append(f'fstab has no {mp} entry')
+        elif len(matches) != 1:
+            problems.append(f'fstab has duplicate {mp} entries')
 
     boot_choice = plan.get('bootloader', 'grub')
     if boot_choice == 'grub':
